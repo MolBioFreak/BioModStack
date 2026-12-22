@@ -18,6 +18,9 @@ export interface StudioTabDraft {
     sdmDraft?: SdmStudioDraft | null;
     cloningSubTab?: string;
     primerSubTab?: 'primers' | 'pcr' | 'sdm';
+    digestExcludedKeys?: string[];
+    cloningBasketDraft?: unknown;
+    rnaResult?: unknown;
 }
 
 interface StudioSessionContextValue {

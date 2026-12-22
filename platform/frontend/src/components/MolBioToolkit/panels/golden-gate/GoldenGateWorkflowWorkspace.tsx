@@ -37,6 +37,14 @@ export default function GoldenGateWorkflowWorkspace({ sequenceData, options: sup
  const configuration: WorkflowRequest | BatchRequest = draft.task === 'assemble_parts' && batchSlots.length ? {schema_version:'bms.golden-gate-batch.v1',base:draft,slots:batchSlots,scope:batchScope} : draft;
  const presets=useQuery({queryKey:['user-templates','golden_gate_design'],queryFn:async()=>(await fetchUserTemplates(undefined,undefined,'golden_gate_design')).data,enabled:presetsOpen,staleTime:300000});
  const [message,setMessage]=useState(''); const [busy,setBusy]=useState(false); const [shelf,setShelf]=useState(false);
+ const [openSections, setOpenSections] = useState<{ reaction: boolean; batch: boolean; provenance: boolean }>({
+  reaction: false,
+  batch: false,
+  provenance: false,
+ });
+ const toggleSection = (section: 'reaction' | 'batch' | 'provenance') => {
+  setOpenSections((prev) => ({ ...prev, [section]: !prev[section] }));
+ };
  const current=useRef(draft); current.current=draft; const active=useRef<AbortController|null>(null); const generation=useRef(0); const selectedRef=useRef(selected); selectedRef.current=selected;
  // A Save acknowledgement replaces the receipt wrapper, not the result or save intent.
  const saveKey=useRef<{result:WorkflowResult;selected:string;name:string;description:string;key:string}|null>(null);
@@ -60,24 +68,87 @@ export default function GoldenGateWorkflowWorkspace({ sequenceData, options: sup
  const download=async()=>{if(!result)return;const displayed={...result,selected_solution_id:selected};try{const saved=visible?.saved;const {data}=await exportGoldenGateDesign(displayed,saved?.selection.solution_id===selected?saved.operation_id:undefined);const url=URL.createObjectURL(data);const a=document.createElement('a');a.href=url;a.download='golden-gate.zip';a.click();URL.revokeObjectURL(url);}catch(e){setMessage(String(e));}};
  const load=(p:Solution)=>{if(!candidate)return;const data=workflowProduct(p,candidate.design,name);const saved=visible?.saved?.selection.solution_id===selected?visible.saved:undefined;if(saved){data.operation='golden_gate_design';data.operationParams={operation_id:saved.operation_id};}onLoadProduct(data,saved?.product_document_id);};
  return <section aria-label="Golden Gate native workflow" className="space-y-4">
- <details onToggle={e=>setPresetsOpen(e.currentTarget.open)}><summary>User-defined standards / saved configurations</summary><p>A named configuration retains this versioned request, exact slots, enzyme and scientific settings. Loading is explicit; it does not run science or apply a shipped standard.</p><Text label="Configuration name" value={name} onChange={v=>{generation.current++;setName(v);}}/><button onClick={async()=>{try{const {data}=await createUserTemplate({name,description,icon:'bookmark',color:'#6B7280',base_template_id:null,model_id:null,mode:'golden_gate_design',params:structuredClone(configuration)});const read=(await fetchUserTemplate(data.id)).data;if(JSON.stringify(read.params)!==JSON.stringify(configuration))throw new Error('Saved configuration differs; inspect retained settings.');void qc.invalidateQueries({queryKey:['user-templates','golden_gate_design']});setMessage(`Saved configuration ${read.name}`);}catch(e){setMessage(String(e));}}}>Save named configuration</button>{presets.data?.map(p=><button key={p.id} onClick={async()=>{try{const {data}=await fetchUserTemplate(p.id);if(data.mode!=='golden_gate_design')throw new Error('Unsupported configuration mode');if(data.params.schema_version==='bms.golden-gate-batch.v1'){const batch=structuredClone(data.params) as BatchRequest;setBatchSlots(batch.slots);setBatchScope(batch.scope);edit(batch.base);}else if(data.params.schema_version==='bms.golden-gate-design.v1'){setBatchSlots([]);edit(structuredClone(data.params) as WorkflowRequest);}else throw new Error('Unsupported configuration version');}catch(e){setMessage(String(e));}}}>Load configuration {p.name}</button>)}</details>
  <h3>Golden Gate design and workup</h3><p>Local planning. No automatic DNA edits, third-party uploads or design on field changes.</p>
- <button onClick={()=>setShelf(!shelf)}>Saved Golden Gate workups{workups.data?` (${workups.data.pages.flat().length} assembly records loaded)`:' (not loaded)'}</button>{shelf&&<div><button onClick={()=>void workups.refetch()}>Refresh workups</button>{workups.data?.pages.flat().map(w=><div key={w.id}>{w.name} · {w.engine}<button onClick={()=>void open(w.id)}>Open {w.name}</button></div>)}{workups.hasNextPage&&<button onClick={()=>void workups.fetchNextPage()}>Load more workups</button>}{workups.error&&<p>{String(workups.error)}</p>}</div>}
- <label>Import frozen workflow.json<input aria-label="Import frozen workflow.json" type="file" accept=".json,application/json" onChange={async e=>{const file=e.target.files?.[0];if(!file)return;const g=++generation.current;active.current?.abort();try{const document=JSON.parse(await file.text());const {data}=await importGoldenGateDesign(document);if(g===generation.current)receive(data);}catch(error){if(g===generation.current)setMessage(String(error));}}}/></label>
+ <div role="group" aria-label="Secondary Golden Gate sections" data-gg-secondary-chips="true" className="flex flex-wrap items-center gap-2">
+  <button
+   type="button"
+   aria-expanded={openSections.reaction}
+   data-gg-chip="reaction"
+   onClick={() => toggleSection('reaction')}
+   className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium transition-colors ${
+    openSections.reaction
+     ? 'border-indigo-400/70 bg-indigo-500/20 text-indigo-100'
+     : 'border-slate-700 bg-slate-800/80 text-slate-300 hover:bg-slate-700/80'
+   }`}
+  >
+   <span>Reaction</span>
+   {reaction && <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" aria-hidden="true" />}
+  </button>
+  <button
+   type="button"
+   aria-expanded={openSections.batch}
+   data-gg-chip="batch"
+   disabled={draft.task !== 'assemble_parts'}
+   onClick={() => toggleSection('batch')}
+   className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
+    openSections.batch
+     ? 'border-indigo-400/70 bg-indigo-500/20 text-indigo-100'
+     : 'border-slate-700 bg-slate-800/80 text-slate-300 hover:bg-slate-700/80'
+   }`}
+  >
+   <span>Batch</span>
+   {batchSlots.length > 0 && <span className="rounded-full bg-black/30 px-1.5 text-[10px] font-mono">{batchSlots.length}</span>}
+  </button>
+  <button
+   type="button"
+   aria-expanded={openSections.provenance}
+   data-gg-chip="provenance"
+   onClick={() => toggleSection('provenance')}
+   className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium transition-colors ${
+    openSections.provenance
+     ? 'border-indigo-400/70 bg-indigo-500/20 text-indigo-100'
+     : 'border-slate-700 bg-slate-800/80 text-slate-300 hover:bg-slate-700/80'
+   }`}
+  >
+   <span>Provenance</span>
+   {visible?.saved && <span className="h-1.5 w-1.5 rounded-full bg-cyan-400" aria-hidden="true" />}
+  </button>
+ </div>
+ {openSections.provenance && (
+  <section aria-label="Provenance and saved configurations" data-gg-section="provenance" className="space-y-3 rounded-lg border border-slate-700/80 bg-slate-900/45 p-3">
+   <details onToggle={e=>setPresetsOpen(e.currentTarget.open)}><summary>User-defined standards / saved configurations</summary><p>A named configuration retains this versioned request, exact slots, enzyme and scientific settings. Loading is explicit; it does not run science or apply a shipped standard.</p><Text label="Configuration name" value={name} onChange={v=>{generation.current++;setName(v);}}/><button type="button" onClick={async()=>{try{const {data}=await createUserTemplate({name,description,icon:'bookmark',color:'#6B7280',base_template_id:null,model_id:null,mode:'golden_gate_design',params:structuredClone(configuration)});const read=(await fetchUserTemplate(data.id)).data;if(JSON.stringify(read.params)!==JSON.stringify(configuration))throw new Error('Saved configuration differs; inspect retained settings.');void qc.invalidateQueries({queryKey:['user-templates','golden_gate_design']});setMessage(`Saved configuration ${read.name}`);}catch(e){setMessage(String(e));}}}>Save named configuration</button>{presets.data?.map(p=><button type="button" key={p.id} onClick={async()=>{try{const {data}=await fetchUserTemplate(p.id);if(data.mode!=='golden_gate_design')throw new Error('Unsupported configuration mode');if(data.params.schema_version==='bms.golden-gate-batch.v1'){const batch=structuredClone(data.params) as BatchRequest;setBatchSlots(batch.slots);setBatchScope(batch.scope);edit(batch.base);}else if(data.params.schema_version==='bms.golden-gate-design.v1'){setBatchSlots([]);edit(structuredClone(data.params) as WorkflowRequest);}else throw new Error('Unsupported configuration version');}catch(e){setMessage(String(e));}}}>Load configuration {p.name}</button>)}</details>
+   <div><button type="button" onClick={()=>setShelf(!shelf)}>Saved Golden Gate workups{workups.data?` (${workups.data.pages.flat().length} assembly records loaded)`:' (not loaded)'}</button>{shelf&&<div><button type="button" onClick={()=>void workups.refetch()}>Refresh workups</button>{workups.data?.pages.flat().map(w=><div key={w.id}>{w.name} · {w.engine}<button type="button" onClick={()=>void open(w.id)}>Open {w.name}</button></div>)}{workups.hasNextPage&&<button type="button" onClick={()=>void workups.fetchNextPage()}>Load more workups</button>}{workups.error&&<p>{String(workups.error)}</p>}</div>}</div>
+   <label>Import frozen workflow.json<input aria-label="Import frozen workflow.json" type="file" accept=".json,application/json" onChange={async e=>{const file=e.target.files?.[0];if(!file)return;const g=++generation.current;active.current?.abort();try{const document=JSON.parse(await file.text());const {data}=await importGoldenGateDesign(document);if(g===generation.current)receive(data);}catch(error){if(g===generation.current)setMessage(String(error));}}}/></label>
+   {result&&<details><summary>Compare externally (copy only)</summary><p>No sequence is uploaded. Empirical reference is not yield.</p><textarea readOnly aria-label="External comparison" value={candidate?candidate.design.solutions.flatMap(s=>s.junctions.map(j=>j.overhang_sequence??'')).join(' '):JSON.stringify(result.evaluation??result.search_result)}/></details>}
+   <p className="text-xs text-slate-400">Repeated stages use saved immutable product revisions. Named configurations retain exact user settings and any authored batch slots; loading never executes science.</p>
+  </section>
+ )}
+ {openSections.batch && draft.task === 'assemble_parts' && (
+  <section aria-label="Combinatorial batch assembly" data-gg-section="batch" className="rounded-lg border border-slate-700/80 bg-slate-900/45 p-3">
+   <GoldenGateBatchPanel base={draft} slots={batchSlots} scope={batchScope} onSlots={setBatchSlots} onScope={setBatchScope} onEdit={edit} onResult={r=>{active.current?.abort();generation.current++;setBusy(false);receive(r);}}/>
+  </section>
+ )}
+ {openSections.reaction && (
+  <section aria-label="Reaction worksheet disclosure" data-gg-section="reaction" className="space-y-2 rounded-lg border border-slate-700/80 bg-slate-900/45 p-3">
+   {reaction ? (
+    <GoldenGateReactionResults result={reaction}/>
+   ) : (
+    <p className="text-xs text-slate-400">
+     No reaction worksheet computed yet. Enable “Optional reaction worksheet” in the workflow controls below and run the Golden Gate task to calculate pipetting volumes.
+    </p>
+   )}
+  </section>
+ )}
  <fieldset disabled={visible?.frozen}><Choice label="Golden Gate task" value={draft.task} values={['assemble_parts','split_target','evaluate_overhangs','optimize_overhangs']} onChange={task=>edit(initialWorkflow(task,draft.task==='assemble_parts'?draft:core))}/><GoldenGateWorkflowControls value={draft} onChange={edit} digests={receipt?.result.requested.task === 'assemble_parts' && draft.task === 'assemble_parts' ? reusableDigestChoices(receipt.result.requested,draft,receipt.result.solutions.find(s=>s.id===selected)?.design.digests ?? []) : []} sourceChoices={[source]} enzymes={enzymes} datasets={(options?.raw_design?.datasets??[]).map(d=>({id:d.id,label:d.id,description:`${d.restriction_enzyme_variant} · ${d.thermal_profile} · ${d.buffer}`}))} tmOptions={tm.data??null}/></fieldset>
- {visible?.frozen?<button onClick={()=>{const request=cloneGoldenGateRequest({...visible.result,selected_solution_id:selected});edit(request);setReceipt(null);}}>Clone retained settings into editable design</button>:<><button onClick={()=>void run()}>{busy?'Restart Golden Gate design':'Run Golden Gate task'}</button>{busy&&<button onClick={()=>{active.current?.abort();generation.current++;setBusy(false);}}>Cancel preview</button>}</>}
- {draft.task==='assemble_parts'&&<GoldenGateBatchPanel base={draft} slots={batchSlots} scope={batchScope} onSlots={setBatchSlots} onScope={setBatchScope} onEdit={edit} onResult={r=>{active.current?.abort();generation.current++;setBusy(false);receive(r);}}/>}
+ {visible?.frozen?<button type="button" onClick={()=>{const request=cloneGoldenGateRequest({...visible.result,selected_solution_id:selected});edit(request);setReceipt(null);}}>Clone retained settings into editable design</button>:<><button type="button" onClick={()=>void run()}>{busy?'Restart Golden Gate design':'Run Golden Gate task'}</button>{busy&&<button type="button" onClick={()=>{active.current?.abort();generation.current++;setBusy(false);}}>Cancel preview</button>}</>}
  {message&&<p role="status" ref={(el) => el?.scrollIntoView?.({ block: 'nearest' })}>{message}</p>}
  {result&&<><ul>{result.diagnostics.map((d,i)=><li key={i}>{d}</li>)}</ul>{result.evaluation&&<GoldenGateFidelityResults result={result.evaluation as unknown as FidelityResult}/>} {result.search_result&&<GoldenGateSearchResults result={result.search_result as unknown as SearchResult} selectedIndex={null} onSelect={(_i,s)=>{if(draft.task==='optimize_overhangs')edit({...initialWorkflow('evaluate_overhangs',core),task:'evaluate_overhangs',fidelity:draft.fidelity,junctions:s.junctions,inventory:[],inventory_complete:false});}}/>}
  {result.solutions.length>0&&<Choice label="Selected workflow candidate" value={selected??''} values={result.solutions.map(s=>s.id)} onChange={v=>{generation.current++;selectedRef.current=v;setSelected(v);setMessage('');}}/>}
  {candidate&&<GoldenGateDesignResults result={candidate.design} selectedSolutionId={candidate.design.selected_solution_id} onSelect={()=>{}} fidelity={candidate.fidelity as unknown as FidelityResult} onLoadProduct={load} renderSequence={p=><SequenceViewer sequenceData={workflowProduct(p,candidate.design,name)} visibility={DEFAULT_VISIBILITY}/>}/>}
  {result.edits.map(e=><GoldenGateDomesticationResults key={e.source_id} result={e.proposal} onAccept={!visible?.frozen&&draft.task==='assemble_parts'?proposal=>edit({...draft,domestication:draft.domestication.map(x=>x.source_id===e.source_id?{...x,accepted_sequence:proposal.proposed_sequence}:x)}):undefined}/>)}
- {reaction&&<GoldenGateReactionResults result={reaction}/>}
- <Text label="Workup name" value={name} onChange={v=>{generation.current++;setName(v);}}/><Text label="Workup description" value={description} onChange={v=>{generation.current++;setDescription(v);}}/>{candidate&&<button onClick={()=>void save()}>Save fixed selected candidate</button>}
- <button onClick={()=>void download()}>Export frozen workup ZIP</button>{visible?.saved&&<button onClick={()=>{const id=visible.saved!.operation_id;const g=++generation.current;void readGoldenGateDesign(id).then(({data})=>{if(g===generation.current)receive(data.result,data);}).catch(e=>{if(g===generation.current)setMessage(String(e));});}}>Reopen retained workup</button>}
- <details><summary>Compare externally (copy only)</summary><p>No sequence is uploaded. Empirical reference is not yield.</p><textarea readOnly aria-label="External comparison" value={candidate?candidate.design.solutions.flatMap(s=>s.junctions.map(j=>j.overhang_sequence??'')).join(' '):JSON.stringify(result.evaluation??result.search_result)}/></details>
+ <Text label="Workup name" value={name} onChange={v=>{generation.current++;setName(v);}}/><Text label="Workup description" value={description} onChange={v=>{generation.current++;setDescription(v);}}/>{candidate&&<button type="button" onClick={()=>void save()}>Save fixed selected candidate</button>}
+ <button type="button" onClick={()=>void download()}>Export frozen workup ZIP</button>{visible?.saved&&<button type="button" onClick={()=>{const id=visible.saved!.operation_id;const g=++generation.current;void readGoldenGateDesign(id).then(({data})=>{if(g===generation.current)receive(data.result,data);}).catch(e=>{if(g===generation.current)setMessage(String(e));});}}>Reopen retained workup</button>}
  </>}
- {visible?.saved&&<button onClick={()=>{const saved=visible.saved!;const request=initialWorkflow('assemble_parts',{...core,sources:[{id:'previous-stage-product',source:{kind:'molecular_revision',revision_id:saved.product_revision_id}}],enzyme:candidate?.fixed_request.enzyme??core.enzyme,primer_settings:candidate?.fixed_request.primer_settings??core.primer_settings});edit(request);setBatchSlots([]);setReceipt(null);setMessage('Next stage uses the saved immutable product revision. Select its preparation and this stage’s enzyme/settings independently; the previous stage is unchanged.');}}>Start next stage from saved immutable product</button>}
- <p>Repeated stages use saved immutable product revisions. Named configurations retain exact user settings and any authored batch slots; loading never executes science.</p>
+ {visible?.saved&&<button type="button" onClick={()=>{const saved=visible.saved!;const request=initialWorkflow('assemble_parts',{...core,sources:[{id:'previous-stage-product',source:{kind:'molecular_revision',revision_id:saved.product_revision_id}}],enzyme:candidate?.fixed_request.enzyme??core.enzyme,primer_settings:candidate?.fixed_request.primer_settings??core.primer_settings});edit(request);setBatchSlots([]);setReceipt(null);setMessage('Next stage uses the saved immutable product revision. Select its preparation and this stage’s enzyme/settings independently; the previous stage is unchanged.');}}>Start next stage from saved immutable product</button>}
  </section>;
 }

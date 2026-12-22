@@ -748,3 +748,209 @@ async def test_sequence_import_astra_1a_only_reuses_matching_current_head_revisi
             assert await session.scalar(select(func.count()).select_from(NucleotideSequence)) == 5
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_sequence_import_reuse_requires_matching_display_metadata(tmp_path):
+    engine = create_molbio_engine(f"sqlite+aiosqlite:///{tmp_path / 'import_reuse_meta.db'}")
+    await init_molbio_db(engine=engine)
+    session_factory = make_molbio_session_factory(engine)
+    try:
+        async with session_factory() as session:
+            # 1. Baseline import with no display metadata (None)
+            base = await seq_import.commit_sequence_import(
+                session,
+                seq_import.SequenceImportRequest(
+                    source_format="raw_dna",
+                    raw_rows=[{"name": "pMeta", "sequence": "ATGCGGTT", "topology": "circular"}],
+                    topology_default="circular",
+                    idempotency_key="meta-k1",
+                ),
+            )
+            r_base = base["records"][0]
+            assert r_base["reused_existing_revision"] is False
+
+            # 2. Empty string metadata normalizes identically to None (legacy compatibility) -> reused
+            empty_str = await seq_import.commit_sequence_import(
+                session,
+                seq_import.SequenceImportRequest(
+                    source_format="raw_dna",
+                    raw_rows=[{
+                        "name": "pMeta",
+                        "sequence": "ATGCGGTT",
+                        "topology": "circular",
+                        "description": "",
+                        "organism": "",
+                        "accession": "",
+                    }],
+                    topology_default="circular",
+                    idempotency_key="meta-k2",
+                ),
+            )
+            assert empty_str["records"][0]["reused_existing_revision"] is True
+            assert empty_str["records"][0]["sequence_id"] == r_base["sequence_id"]
+
+            # 3. Different description -> MUST create a new record, not drop description
+            diff_desc = await seq_import.commit_sequence_import(
+                session,
+                seq_import.SequenceImportRequest(
+                    source_format="raw_dna",
+                    raw_rows=[{
+                        "name": "pMeta",
+                        "sequence": "ATGCGGTT",
+                        "topology": "circular",
+                        "description": "High-copy cloning vector",
+                    }],
+                    topology_default="circular",
+                    idempotency_key="meta-k3",
+                ),
+            )
+            r_desc = diff_desc["records"][0]
+            assert r_desc["reused_existing_revision"] is False
+            assert r_desc["sequence_id"] != r_base["sequence_id"]
+            assert r_desc["description"] == "High-copy cloning vector"
+
+            # 4. Different organism -> MUST create a new record, not drop organism
+            diff_org = await seq_import.commit_sequence_import(
+                session,
+                seq_import.SequenceImportRequest(
+                    source_format="raw_dna",
+                    raw_rows=[{
+                        "name": "pMeta",
+                        "sequence": "ATGCGGTT",
+                        "topology": "circular",
+                        "organism": "Escherichia coli",
+                    }],
+                    topology_default="circular",
+                    idempotency_key="meta-k4",
+                ),
+            )
+            r_org = diff_org["records"][0]
+            assert r_org["reused_existing_revision"] is False
+            assert r_org["sequence_id"] not in {r_base["sequence_id"], r_desc["sequence_id"]}
+            assert r_org["organism"] == "Escherichia coli"
+
+            # 5. Different accession -> MUST create a new record, not drop accession
+            diff_acc = await seq_import.commit_sequence_import(
+                session,
+                seq_import.SequenceImportRequest(
+                    source_format="raw_dna",
+                    raw_rows=[{
+                        "name": "pMeta",
+                        "sequence": "ATGCGGTT",
+                        "topology": "circular",
+                        "accession": "NC_000913.3",
+                    }],
+                    topology_default="circular",
+                    idempotency_key="meta-k5",
+                ),
+            )
+            r_acc = diff_acc["records"][0]
+            assert r_acc["reused_existing_revision"] is False
+            assert r_acc["sequence_id"] not in {
+                r_base["sequence_id"],
+                r_desc["sequence_id"],
+                r_org["sequence_id"],
+            }
+            assert r_acc["accession"] == "NC_000913.3"
+
+            # 6. Identical sequence + topology + name + features + display metadata -> reused
+            same_acc = await seq_import.commit_sequence_import(
+                session,
+                seq_import.SequenceImportRequest(
+                    source_format="raw_dna",
+                    raw_rows=[{
+                        "name": "pMeta",
+                        "sequence": "ATGCGGTT",
+                        "topology": "circular",
+                        "accession": "NC_000913.3",
+                    }],
+                    topology_default="circular",
+                    idempotency_key="meta-k6",
+                ),
+            )
+            assert same_acc["records"][0]["reused_existing_revision"] is True
+            assert same_acc["records"][0]["sequence_id"] == r_acc["sequence_id"]
+
+            # 7. Legacy snapshot omitting organism/accession/description keys still reuses when import has none,
+            #    and creates a fresh record when the import supplies new display metadata.
+            from molbio_models import MolecularDocument
+
+            legacy_seq_str = "CCGGAATT"
+            legacy_seq = NucleotideSequence(
+                id="legacy-meta-doc",
+                name="pLegacy",
+                description=None,
+                sequence=legacy_seq_str,
+                sequence_type="dna",
+                molecule_strandedness="double",
+                molecule_orientation="not_applicable",
+                is_circular=True,
+                length=len(legacy_seq_str),
+                features=[],
+                primers=[],
+                analysis_tracks=[],
+                organism=None,
+                accession=None,
+                version=1,
+            )
+            legacy_doc = MolecularDocument(
+                id="legacy-meta-doc",
+                document_kind="dna",
+                name="pLegacy",
+            )
+            legacy_rev = MolecularRevision(
+                id="legacy-meta-rev-1",
+                document_id="legacy-meta-doc",
+                revision_number=1,
+                change_kind="import",
+                content_sha256=hashlib.sha256(legacy_seq_str.encode("utf-8")).hexdigest(),
+                content_length=len(legacy_seq_str),
+                snapshot={
+                    "id": "legacy-meta-doc",
+                    "name": "pLegacy",
+                    "sequence": legacy_seq_str,
+                    "sequence_type": "dna",
+                    "is_circular": True,
+                    "features": [],
+                },
+                provenance={},
+                created_by="server",
+            )
+            session.add_all([legacy_seq, legacy_doc, legacy_rev])
+            await session.flush()
+            legacy_doc.current_revision_id = legacy_rev.id
+            await session.commit()
+
+            legacy_reuse = await seq_import.commit_sequence_import(
+                session,
+                seq_import.SequenceImportRequest(
+                    source_format="raw_dna",
+                    raw_rows=[{"name": "pLegacy", "sequence": legacy_seq_str, "topology": "circular"}],
+                    topology_default="circular",
+                    idempotency_key="meta-k7",
+                ),
+            )
+            assert legacy_reuse["records"][0]["reused_existing_revision"] is True
+            assert legacy_reuse["records"][0]["sequence_id"] == "legacy-meta-doc"
+
+            legacy_with_org = await seq_import.commit_sequence_import(
+                session,
+                seq_import.SequenceImportRequest(
+                    source_format="raw_dna",
+                    raw_rows=[{
+                        "name": "pLegacy",
+                        "sequence": legacy_seq_str,
+                        "topology": "circular",
+                        "organism": "Bacillus subtilis",
+                    }],
+                    topology_default="circular",
+                    idempotency_key="meta-k8",
+                ),
+            )
+            assert legacy_with_org["records"][0]["reused_existing_revision"] is False
+            assert legacy_with_org["records"][0]["sequence_id"] != "legacy-meta-doc"
+            assert legacy_with_org["records"][0]["organism"] == "Bacillus subtilis"
+            assert await session.scalar(select(func.count()).select_from(NucleotideSequence)) == 6
+    finally:
+        await engine.dispose()

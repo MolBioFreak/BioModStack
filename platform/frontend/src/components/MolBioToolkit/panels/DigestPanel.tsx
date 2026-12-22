@@ -46,6 +46,8 @@ interface DigestPanelProps {
     onSimulateDigest: (enzymeIds: string[], excludedCleavageGroupIds?: string[]) => void;
     onAnalyzeAll?: () => Promise<RestrictionAnalysisBatch | undefined> | void;
     onReadEnzymeDetails?: (enzymeIds: string[]) => Promise<RestrictionRecord[]>;
+    initialExcluded?: string[];
+    onExcludedChange?: (ids: string[]) => void;
 }
 
 interface EnzymeCutData {
@@ -141,7 +143,7 @@ const CUT_FILTERS: Array<[CutFilter, string]> = [['all','All'],['unique','1x'],[
 const GROUP_FILTERS: Array<[GroupFilter, string]> = [['all','All Types'],['golden_gate','Golden Gate'],['digest','Digest-ready'],['nicking','Nicking'],['recognition_only','Recognition only']];
 const QUICK: Array<[QuickMapGroup, string]> = [['unique','Map all 1x'],['double','Map all 2x'],['three_plus','Map all 3x+'],['nicking','Map nicking'],['type_iis','Map Golden Gate']];
 
-export function DigestPanel({ mobile = false, compactLandscape = false, sequenceData, selection, onHighlight, selectedEnzymes = [], onEnzymesChange, onMapVisibilityRequest, groupSameSiteLabels = true, onGroupSameSiteLabelsChange, catalog, catalogRecords, analysis, authorityLoading, authorityError, digestSimulation, digestLoading, digestError, onDigestSelectionChange, onSimulateDigest, onAnalyzeAll, onReadEnzymeDetails, productEvidence, sequenceId, onUseInAssembly }: DigestPanelProps) {
+export function DigestPanel({ mobile = false, compactLandscape = false, sequenceData, selection, onHighlight, selectedEnzymes = [], onEnzymesChange, onMapVisibilityRequest, groupSameSiteLabels = true, onGroupSameSiteLabelsChange, catalog, catalogRecords, analysis, authorityLoading, authorityError, digestSimulation, digestLoading, digestError, onDigestSelectionChange, onSimulateDigest, onAnalyzeAll, onReadEnzymeDetails, productEvidence, sequenceId, onUseInAssembly , initialExcluded, onExcludedChange }: DigestPanelProps) {
     const substrateError = sequenceData.moleculeStrandedness !== 'double'
         ? 'Digest requires confirmed double-stranded DNA. Single-stranded or unknown substrates are unsupported.'
         : null;
@@ -165,7 +167,12 @@ export function DigestPanel({ mobile = false, compactLandscape = false, sequence
     };
     const visibleDetails = detailState?.key === detailKey ? detailState : null;
     const [saveState, setSaveState] = useState<{ simulation: RestrictionDigestSimulation; pending?: boolean; saved?: RestrictionDigestSaveAcknowledgement; error?: string } | null>(null);
-    const [excluded, setExcluded] = useState<string[]>([]);
+    const [excluded, setExcluded] = useState<string[]>(() => initialExcluded ?? []);
+    const onExcludedChangeRef = useRef(onExcludedChange);
+    onExcludedChangeRef.current = onExcludedChange;
+    useEffect(() => {
+        onExcludedChangeRef.current?.(excluded);
+    }, [excluded]);
     const [savedOpen, setSavedOpen] = useState(false);
     const [analyzeAllError, setAnalyzeAllError] = useState<string | null>(null);
     const appliedExcluded = digestSimulation?.excluded_cleavage_group_ids ?? [];

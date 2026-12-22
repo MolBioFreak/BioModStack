@@ -1,5 +1,8 @@
 import type {
     Primer as LibraryPrimer,
+    PrimerPairQcEntry,
+    PrimerQcEntry,
+    PrimerQcProfile,
     PrimerQcResponse,
     PrimerTmOptionsResponse,
     PrimerTmSettings,
@@ -7,6 +10,241 @@ import type {
 import type { Primer } from '../../types';
 import { PrimerThermoSection } from '../PrimerThermoSection';
 import { inferSequenceTypeFromSequence, sequenceUnitLabel } from '../../utils/nucleotides';
+
+type MatrixCellStatus = 'clean' | 'warning' | 'risk' | 'unavailable';
+
+interface MatrixNode {
+    key: string;
+    id: string | null;
+    name: string;
+    entry: PrimerQcEntry | null;
+}
+
+const MATRIX_STATUS_CLASS: Record<MatrixCellStatus, string> = {
+    clean: 'border-emerald-500/40 bg-emerald-500/20 text-emerald-200',
+    warning: 'border-amber-500/45 bg-amber-500/25 text-amber-200',
+    risk: 'border-rose-500/50 bg-rose-500/25 text-rose-200 font-semibold',
+    unavailable: 'border-slate-700 bg-slate-800/70 text-slate-400',
+};
+
+function readOptionalDeltaG(pair: PrimerPairQcEntry): number | null {
+    const candidate = pair as PrimerPairQcEntry & { heterodimer_dg?: unknown; dg_kcal_mol?: unknown };
+    const value = typeof candidate.heterodimer_dg === 'number'
+        ? candidate.heterodimer_dg
+        : typeof candidate.dg_kcal_mol === 'number'
+            ? candidate.dg_kcal_mol
+            : null;
+    return value !== null && Number.isFinite(value) ? value : null;
+}
+
+function classifyPairStatus(
+    pair: PrimerPairQcEntry | undefined,
+    qcProfile: PrimerQcProfile | undefined,
+): { status: MatrixCellStatus; label: string; title: string } {
+    if (!pair) {
+        return { status: 'unavailable', label: '—', title: 'No pairwise QC data' };
+    }
+    const dg = readOptionalDeltaG(pair);
+    const moderate = qcProfile?.moderate_complement_bases ?? 6;
+    const strong = qcProfile?.strong_complement_bases ?? 8;
+    const threePrimeWarn = qcProfile?.three_prime_warning_bases ?? 4;
+    const hetero = pair.heterodimer_complement;
+    const threePrime = pair.three_prime_heterodimer;
+
+    let status: MatrixCellStatus = 'unavailable';
+    if (dg !== null) {
+        status = dg <= -10 ? 'risk' : dg <= -5 ? 'warning' : 'clean';
+    } else if (hetero !== null || threePrime !== null) {
+        const isRisk = (hetero !== null && hetero >= strong)
+            || (threePrime !== null && threePrime >= threePrimeWarn + 2)
+            || (threePrime !== null && threePrime >= threePrimeWarn && hetero !== null && hetero >= moderate);
+        const isWarning = (hetero !== null && hetero >= moderate)
+            || (threePrime !== null && threePrime >= threePrimeWarn)
+            || pair.warnings.length > 0;
+        status = isRisk ? 'risk' : isWarning ? 'warning' : 'clean';
+    } else if (pair.warnings.length > 0) {
+        status = 'warning';
+    }
+
+    const label = dg !== null
+        ? `${dg.toFixed(1)}`
+        : hetero !== null
+            ? `${hetero} bp`
+            : '—';
+
+    const parts = [
+        `${pair.left_name || 'Primer A'} × ${pair.right_name || 'Primer B'}`,
+        dg !== null ? `ΔG ${dg.toFixed(1)} kcal/mol` : null,
+        `heterodimer ${hetero ?? 'unavailable'} bp`,
+        `3′ ${threePrime ?? 'unavailable'} bp`,
+        pair.warnings.length > 0 ? pair.warnings.join('; ') : null,
+    ].filter(Boolean);
+
+    return { status, label, title: parts.join(' • ') };
+}
+
+function classifySelfStatus(
+    entry: PrimerQcEntry | null,
+    name: string,
+    qcProfile: PrimerQcProfile | undefined,
+): { status: MatrixCellStatus; label: string; title: string } {
+    if (!entry) {
+        return { status: 'unavailable', label: 'self', title: `${name} self-dimer: unavailable` };
+    }
+    const moderate = qcProfile?.moderate_complement_bases ?? 6;
+    const strong = qcProfile?.strong_complement_bases ?? 8;
+    const threePrimeWarn = qcProfile?.three_prime_warning_bases ?? 4;
+    const selfComp = entry.qc.max_self_complement;
+    const threePrimeSelf = entry.qc.three_prime_self_complement;
+
+    let status: MatrixCellStatus = 'unavailable';
+    if (selfComp !== null || threePrimeSelf !== null) {
+        const isRisk = (selfComp !== null && selfComp >= strong)
+            || (threePrimeSelf !== null && threePrimeSelf >= threePrimeWarn + 2);
+        const isWarning = (selfComp !== null && selfComp >= moderate)
+            || (threePrimeSelf !== null && threePrimeSelf >= threePrimeWarn)
+            || entry.qc.warnings.length > 0;
+        status = isRisk ? 'risk' : isWarning ? 'warning' : 'clean';
+    } else if (entry.qc.warnings.length > 0) {
+        status = 'warning';
+    }
+
+    const label = selfComp !== null ? `self ${selfComp}` : 'self';
+    const title = [
+        `${name} (self)`,
+        `self ${selfComp ?? 'unavailable'} bp`,
+        `3′ self ${threePrimeSelf ?? 'unavailable'} bp`,
+        `hairpin ${entry.qc.max_hairpin_stem ?? 'unavailable'} bp`,
+        entry.qc.warnings.length > 0 ? entry.qc.warnings.join('; ') : null,
+    ].filter(Boolean).join(' • ');
+
+    return { status, label, title };
+}
+
+function buildMatrixNodes(sequenceQc: PrimerQcResponse | null): MatrixNode[] {
+    if (!sequenceQc) return [];
+    if (sequenceQc.primers.length >= 2) {
+        return sequenceQc.primers.map((entry, idx) => {
+            const name = entry.name || `Primer ${idx + 1}`;
+            const id = entry.id ?? null;
+            return { key: id || `${name}:${idx}`, id, name, entry };
+        });
+    }
+    if (sequenceQc.pairwise.length === 0) return [];
+    const seen = new Map<string, MatrixNode>();
+    for (const pair of sequenceQc.pairwise) {
+        const sides: Array<{ id: string | null; name: string }> = [
+            { id: pair.left_id ?? null, name: pair.left_name || 'Primer A' },
+            { id: pair.right_id ?? null, name: pair.right_name || 'Primer B' },
+        ];
+        for (const side of sides) {
+            const key = side.id || side.name;
+            if (!seen.has(key)) {
+                const entry = sequenceQc.primers.find((p) => (
+                    (side.id && p.id === side.id) || (p.name && p.name === side.name)
+                )) ?? null;
+                seen.set(key, { key, id: side.id, name: side.name, entry });
+            }
+        }
+    }
+    return Array.from(seen.values());
+}
+
+function findPairEntry(
+    pairwise: PrimerPairQcEntry[],
+    left: MatrixNode,
+    right: MatrixNode,
+): PrimerPairQcEntry | undefined {
+    const matchesNode = (id: string | null | undefined, name: string | null | undefined, node: MatrixNode) => (
+        (node.id && id && node.id === id) || (Boolean(name) && name === node.name)
+    );
+    return pairwise.find((pair) => (
+        (matchesNode(pair.left_id, pair.left_name, left) && matchesNode(pair.right_id, pair.right_name, right))
+        || (matchesNode(pair.left_id, pair.left_name, right) && matchesNode(pair.right_id, pair.right_name, left))
+    ));
+}
+
+function PairCompatibilityMatrix({
+    sequenceQc,
+    qcProfile,
+}: {
+    sequenceQc: PrimerQcResponse;
+    qcProfile: PrimerQcProfile | undefined;
+}) {
+    const nodes = buildMatrixNodes(sequenceQc);
+    if (nodes.length < 2) return null;
+
+    return (
+        <div
+            data-primer-qc-matrix="true"
+            className="mt-2 space-y-2 rounded-md border border-slate-800 bg-slate-950/70 p-2.5"
+        >
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className="font-medium text-slate-200">Pair Compatibility Matrix</span>
+                <div className="flex items-center gap-2.5 text-[11px] text-slate-400">
+                    <span className="inline-flex items-center gap-1">
+                        <span className="inline-block h-2 w-2 rounded-full bg-emerald-400" />
+                        Clean
+                    </span>
+                    <span className="inline-flex items-center gap-1">
+                        <span className="inline-block h-2 w-2 rounded-full bg-amber-400" />
+                        Warning
+                    </span>
+                    <span className="inline-flex items-center gap-1">
+                        <span className="inline-block h-2 w-2 rounded-full bg-rose-400" />
+                        Risk
+                    </span>
+                </div>
+            </div>
+            <div className="overflow-x-auto">
+                <table className="w-full border-separate border-spacing-1 text-[11px]">
+                    <thead>
+                        <tr>
+                            <th className="px-1.5 py-1 text-left font-medium text-slate-400">Primer</th>
+                            {nodes.map((col) => (
+                                <th
+                                    key={col.key}
+                                    title={col.name}
+                                    className="max-w-[96px] truncate px-1.5 py-1 text-center font-medium text-slate-300"
+                                >
+                                    {col.name}
+                                </th>
+                            ))}
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {nodes.map((row, rowIdx) => (
+                            <tr key={row.key}>
+                                <th
+                                    title={row.name}
+                                    className="max-w-[110px] truncate px-1.5 py-1 text-left font-medium text-slate-300"
+                                >
+                                    {row.name}
+                                </th>
+                                {nodes.map((col, colIdx) => {
+                                    const cell = rowIdx === colIdx
+                                        ? classifySelfStatus(row.entry, row.name, qcProfile)
+                                        : classifyPairStatus(findPairEntry(sequenceQc.pairwise, row, col), qcProfile);
+                                    return (
+                                        <td
+                                            key={col.key}
+                                            data-qc-status={cell.status}
+                                            data-qc-diagonal={rowIdx === colIdx ? 'true' : 'false'}
+                                            title={cell.title}
+                                            className={`rounded border px-1.5 py-1 text-center font-mono whitespace-nowrap ${MATRIX_STATUS_CLASS[cell.status]}`}
+                                        >
+                                            {cell.label}
+                                        </td>
+                                    );
+                                })}
+                            </tr>
+                        ))}
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    );
+}
 
 export function PrimerQcTab({
     qcProfile,
@@ -70,24 +308,27 @@ export function PrimerQcTab({
                         ))}
                     </div>
 
-                    {(sequenceQc?.pairwise || []).length > 0 && (
+                    {sequenceQc && ((sequenceQc.pairwise || []).length > 0 || (sequenceQc.primers || []).length >= 2) && (
                         <div className="rounded-lg border border-slate-700 bg-slate-900/50 p-3">
                             <div className="font-medium text-slate-200">Pairwise Dimer Review</div>
-                            <div className="mt-3 space-y-2">
-                                {sequenceQc?.pairwise.map((pair, index) => (
-                                    <div key={`${pair.left_id || pair.left_name}:${pair.right_id || pair.right_name}:${index}`} className="rounded border border-slate-800 bg-slate-950/70 px-3 py-2">
-                                        <div className="text-sm text-slate-200">
-                                            {(pair.left_name || 'Primer A')} × {(pair.right_name || 'Primer B')}
+                            <PairCompatibilityMatrix sequenceQc={sequenceQc} qcProfile={qcProfile} />
+                            {(sequenceQc.pairwise || []).length > 0 && (
+                                <div className="mt-3 space-y-2">
+                                    {sequenceQc.pairwise.map((pair, index) => (
+                                        <div key={`${pair.left_id || pair.left_name}:${pair.right_id || pair.right_name}:${index}`} className="rounded border border-slate-800 bg-slate-950/70 px-3 py-2">
+                                            <div className="text-sm text-slate-200">
+                                                {(pair.left_name || 'Primer A')} × {(pair.right_name || 'Primer B')}
+                                            </div>
+                                            <div className="mt-1 text-xs text-slate-500">
+                                                heterodimer {pair.heterodimer_complement ?? 'unavailable'} • 3′ heterodimer {pair.three_prime_heterodimer ?? 'unavailable'}
+                                            </div>
+                                            {pair.warnings.length > 0 && (
+                                                <div className="mt-2 text-xs text-amber-300">{pair.warnings.join(' • ')}</div>
+                                            )}
                                         </div>
-                                        <div className="mt-1 text-xs text-slate-500">
-                                            heterodimer {pair.heterodimer_complement ?? 'unavailable'} • 3′ heterodimer {pair.three_prime_heterodimer ?? 'unavailable'}
-                                        </div>
-                                        {pair.warnings.length > 0 && (
-                                            <div className="mt-2 text-xs text-amber-300">{pair.warnings.join(' • ')}</div>
-                                        )}
-                                    </div>
-                                ))}
-                            </div>
+                                    ))}
+                                </div>
+                            )}
                         </div>
                     )}
                 </>

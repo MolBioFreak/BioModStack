@@ -48,6 +48,8 @@ export interface WorkspaceTab {
     sequenceType: SequenceData['sequenceType'];
     exactMolecularRevision: MolecularRevision | null;
     savedPresent?: SequenceData | null;
+    baseVersion?: number | null;
+    baseRevisionId?: string | null;
 }
 
 export interface PendingWorkspaceTransition {
@@ -115,6 +117,8 @@ export function createInitialWorkspaceTab(): WorkspaceTab {
         sequenceType: EMPTY_SEQUENCE.sequenceType,
         exactMolecularRevision: null,
         savedPresent: historyState.present,
+        baseVersion: null,
+        baseRevisionId: null,
     };
 }
 

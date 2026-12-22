@@ -45,6 +45,7 @@ export function EditPanel({
     const [replaceText, setReplaceText] = useState('');
     const [insertPosition, setInsertPosition] = useState<'start' | 'end' | 'cursor'>('cursor');
     const [activeTab, setActiveTab] = useState<'insert' | 'edit' | 'transform'>('edit');
+    const [editError, setEditError] = useState<string | null>(null);
 
     const isRNA = sequenceData.sequenceType === 'rna';
     const sequenceType = isRNA ? 'rna' : 'dna';
@@ -79,7 +80,7 @@ export function EditPanel({
         if (!insertText.trim()) return;
         const cleanedInsert = cleanSequence(insertText);
         if (!validateSequence(cleanedInsert)) {
-            alert('Invalid characters in sequence. Only ACGT (or ACGU for RNA) and IUPAC codes are allowed.');
+            setEditError('Invalid characters in sequence. Only ACGT (or ACGU for RNA) and IUPAC codes are allowed.');
             return;
         }
 
@@ -93,6 +94,7 @@ export function EditPanel({
             position = selection?.start ?? sequenceData.sequence.length;
         }
 
+        setEditError(null);
         onSequenceChange(
             applyInsertEdit(sequenceData, position, cleanedInsert),
             `Insert ${cleanedInsert.length}${unitLabel} at position ${position + 1}`,
@@ -115,11 +117,12 @@ export function EditPanel({
         if (!contiguousSelection || !replaceText.trim()) return;
         const cleanedReplace = cleanSequence(replaceText);
         if (!validateSequence(cleanedReplace)) {
-            alert('Invalid characters in sequence.');
+            setEditError('Invalid characters in sequence. Only ACGT (or ACGU for RNA) and IUPAC codes are allowed.');
             return;
         }
 
         const { start, end } = contiguousSelection;
+        setEditError(null);
         onSequenceChange(
             applyReplaceEdit(sequenceData, start, end, cleanedReplace),
             `Replace ${end - start}${unitLabel} with ${cleanedReplace.length}${unitLabel}`,
@@ -250,7 +253,10 @@ export function EditPanel({
                 {(['edit', 'insert', 'transform'] as const).map(tab => (
                     <button
                         key={tab}
-                        onClick={() => setActiveTab(tab)}
+                        onClick={() => {
+                            setActiveTab(tab);
+                            setEditError(null);
+                        }}
                         className={`px-3 py-1.5 rounded capitalize transition-colors ${activeTab === tab
                                 ? 'bg-blue-600 text-white'
                                 : 'bg-slate-700 hover:bg-slate-600 text-slate-300'
@@ -260,6 +266,22 @@ export function EditPanel({
                     </button>
                 ))}
             </div>
+
+            {editError && (
+                <div
+                    role="alert"
+                    className="flex items-start justify-between gap-2 rounded border border-red-700/60 bg-red-950/40 px-2.5 py-1.5 text-xs text-red-200"
+                >
+                    <span>{editError}</span>
+                    <button
+                        type="button"
+                        onClick={() => setEditError(null)}
+                        className="shrink-0 underline hover:text-white"
+                    >
+                        Dismiss
+                    </button>
+                </div>
+            )}
 
             {/* Selection info */}
             <div className="p-2 bg-slate-800 rounded text-xs">
@@ -308,7 +330,10 @@ export function EditPanel({
                         <label className="text-xs text-slate-400">Replace selection with:</label>
                         <textarea
                             value={replaceText}
-                            onChange={(e) => setReplaceText(e.target.value)}
+                            onChange={(e) => {
+                                setReplaceText(e.target.value);
+                                setEditError(null);
+                            }}
                             placeholder="Enter replacement sequence..."
                             className="w-full px-2 py-1.5 bg-slate-800 border border-slate-600 rounded text-sm font-mono resize-none focus:outline-none focus:border-blue-500"
                             rows={2}
@@ -365,7 +390,10 @@ export function EditPanel({
                         <label className="text-xs text-slate-400">Sequence to insert:</label>
                         <textarea
                             value={insertText}
-                            onChange={(e) => setInsertText(e.target.value)}
+                            onChange={(e) => {
+                                setInsertText(e.target.value);
+                                setEditError(null);
+                            }}
                             placeholder="Paste or type sequence..."
                             className="w-full px-2 py-1.5 bg-slate-800 border border-slate-600 rounded text-sm font-mono resize-none focus:outline-none focus:border-blue-500"
                             rows={3}

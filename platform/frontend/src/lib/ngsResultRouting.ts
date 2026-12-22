@@ -153,6 +153,31 @@ export function ngsJobShouldPoll(status: string | null | undefined): boolean {
 
 export const ALIGNMENTS_PREFILL_STORAGE_KEY = 'bms.alignments.prefill.v1';
 export const MOLBIO_ALIGNMENT_PREFILL_STORAGE_KEY = 'bms.molbio.alignment.prefill.v1';
+export const MOLBIO_ALIGNMENT_CONSUMED_STORAGE_KEY = 'bms.molbio.alignment.consumed.v1';
+
+const MAX_TRACKED_CONSUMED_TRANSFERS = 50;
+
+function readConsumedTransferIds(): string[] {
+    try {
+        const raw = window.sessionStorage.getItem(MOLBIO_ALIGNMENT_CONSUMED_STORAGE_KEY);
+        if (!raw) return [];
+        const parsed = JSON.parse(raw);
+        return Array.isArray(parsed) ? parsed.filter((id): id is string => typeof id === 'string' && id.length > 0) : [];
+    } catch {
+        return [];
+    }
+}
+
+function recordConsumedTransferId(transferId: string): void {
+    try {
+        const existing = readConsumedTransferIds().filter((id) => id !== transferId);
+        existing.push(transferId);
+        const bounded = existing.slice(-MAX_TRACKED_CONSUMED_TRANSFERS);
+        window.sessionStorage.setItem(MOLBIO_ALIGNMENT_CONSUMED_STORAGE_KEY, JSON.stringify(bounded));
+    } catch {
+        // Ignore storage quota / private mode failures.
+    }
+}
 
 export interface AlignmentsFastaHandoff {
     fasta: string;
@@ -306,7 +331,10 @@ export function peekMolBioAlignmentHandoff(): MolBioAlignmentHandoff | null {
     }
 }
 
-export function consumeMolBioAlignmentHandoff(expectedSequenceId?: string | null): MolBioAlignmentHandoff | null {
+export function consumeMolBioAlignmentHandoff(
+    expectedSequenceId?: string | null,
+    expectedRevisionId?: string | null,
+): MolBioAlignmentHandoff | null {
     try {
         const parsed = peekMolBioAlignmentHandoff();
         if (!parsed) return null;
@@ -317,7 +345,21 @@ export function consumeMolBioAlignmentHandoff(expectedSequenceId?: string | null
         ) {
             return null;
         }
+        if (
+            expectedRevisionId
+            && parsed.targetRevisionId
+            && parsed.targetRevisionId !== expectedRevisionId
+        ) {
+            return null;
+        }
+        if (parsed.transferId && readConsumedTransferIds().includes(parsed.transferId)) {
+            window.sessionStorage.removeItem(MOLBIO_ALIGNMENT_PREFILL_STORAGE_KEY);
+            return null;
+        }
         window.sessionStorage.removeItem(MOLBIO_ALIGNMENT_PREFILL_STORAGE_KEY);
+        if (parsed.transferId) {
+            recordConsumedTransferId(parsed.transferId);
+        }
         return parsed;
     } catch {
         return null;

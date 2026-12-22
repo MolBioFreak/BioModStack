@@ -110,8 +110,8 @@ function alignmentBlocks(
         query: string;
     }> = [];
 
-    let referencePosition = result.reference_start;
-    let queryPosition = result.query_start;
+    let referencePosition = typeof result.reference_start === 'number' ? result.reference_start : 0;
+    let queryPosition = typeof result.query_start === 'number' ? result.query_start : 0;
     const wraps = Boolean(result.reference_wraps_origin);
     const circularLength = wraps && referenceLength ? referenceLength : undefined;
 
@@ -166,11 +166,16 @@ export function AlignmentPanel({
     initialDraft = null,
     onDraftChange,
 }: AlignmentPanelProps) {
+    const referenceRevisionId = selectedExactRevisionId ?? sequenceData.currentRevisionId ?? null;
     const [referenceScope, setReferenceScope] = useState<'full' | 'selection'>(() => initialDraft?.referenceScope ?? 'full');
     const [mode, setMode] = useState<AlignmentMode>(() => initialDraft?.mode ?? 'placement');
     const [strand, setStrand] = useState<StrandMode>(() => initialDraft?.strand ?? 'auto');
     const [circularReference, setCircularReference] = useState(() => initialDraft?.circularReference ?? sequenceData.circular);
-    const [ngsHandoff] = useState(() => (initialDraft?.queryRaw ? null : consumeMolBioAlignmentHandoff(selectedSequenceId)));
+    const [ngsHandoff] = useState(() => (
+        initialDraft?.queryRaw
+            ? null
+            : consumeMolBioAlignmentHandoff(selectedSequenceId, referenceRevisionId)
+    ));
     const [comparisonTargetId, setComparisonTargetId] = useState(() => initialDraft?.comparisonTargetId ?? '');
     const [queryName, setQueryName] = useState(() => initialDraft?.queryName ?? ngsHandoff?.queryName ?? '');
     const [queryRaw, setQueryRaw] = useState(() => initialDraft?.queryRaw ?? ngsHandoff?.querySequence ?? '');
@@ -193,6 +198,7 @@ export function AlignmentPanel({
     const [saveError, setSaveError] = useState<string | null>(null);
 
     const manualEditCountRef = useRef(0);
+    const consumedTransferIdsRef = useRef<Set<string>>(new Set(ngsHandoff?.transferId ? [ngsHandoff.transferId] : []));
     const ngsJobsAbortRef = useRef<AbortController | null>(null);
     const ngsConsensusAbortRef = useRef<AbortController | null>(null);
     const alignAbortRef = useRef<AbortController | null>(null);
@@ -203,18 +209,20 @@ export function AlignmentPanel({
         alignAbortRef.current?.abort();
     }, []);
 
-    // If selectedSequenceId arrives after mount, consume any matching target-bound NGS handoff.
+    // If selectedSequenceId or revision arrives after mount, consume any matching target-bound NGS handoff.
     useEffect(() => {
         if (!selectedSequenceId || queryRaw.trim() || manualEditCountRef.current > 0) return;
-        const pending = consumeMolBioAlignmentHandoff(selectedSequenceId);
+        const pending = consumeMolBioAlignmentHandoff(selectedSequenceId, referenceRevisionId);
         if (!pending) return;
+        if (pending.transferId && consumedTransferIdsRef.current.has(pending.transferId)) return;
+        if (pending.transferId) consumedTransferIdsRef.current.add(pending.transferId);
         setQueryName(pending.queryName);
         setQueryRaw(pending.querySequence);
         if (pending.sourceJobId) setSelectedNgsJobId(pending.sourceJobId);
         setNgsLoadNotice(
             `Loaded ${pending.queryName}${pending.sourceJobId ? ` from NGS run ${pending.sourceJobId}` : ''}.`,
         );
-    }, [queryRaw, selectedSequenceId]);
+    }, [queryRaw, referenceRevisionId, selectedSequenceId]);
 
     const loadCompletedNgsJobs = async (force = false) => {
         if (sequencingEnabled === false) return;
@@ -411,7 +419,6 @@ export function AlignmentPanel({
         () => comparisonTargets.find((item) => item.id === comparisonTargetId) ?? null,
         [comparisonTargetId, comparisonTargets],
     );
-    const referenceRevisionId = selectedExactRevisionId ?? sequenceData.currentRevisionId ?? null;
     const queryMatchesTarget = Boolean(
         selectedComparisonTarget
         && !selectedComparisonTarget.isDirty
@@ -596,19 +603,58 @@ export function AlignmentPanel({
     };
 
     if (savedAlignmentRecord) {
+        type StoredAlignmentResult = SequenceAlignmentResult & {
+            slice_reference_start?: number | null;
+            slice_reference_end?: number | null;
+        };
         const storedResult = savedAlignmentRecord.has_full_result && savedAlignmentRecord.result
-            ? (savedAlignmentRecord.result as unknown as SequenceAlignmentResult)
+            ? (savedAlignmentRecord.result as unknown as StoredAlignmentResult)
             : null;
-        const savedRefOffset = savedAlignmentRecord.reference_start ?? 0;
+        const savedSliceStart = typeof storedResult?.slice_reference_start === 'number'
+            ? storedResult.slice_reference_start
+            : (savedAlignmentRecord.reference_start ?? 0);
+        const savedSliceEnd = typeof storedResult?.slice_reference_end === 'number'
+            ? storedResult.slice_reference_end
+            : (savedAlignmentRecord.reference_end ?? null);
+        const savedIsSliced = storedResult?.slice_reference_start != null
+            || storedResult?.slice_reference_end != null
+            || savedAlignmentRecord.reference_start != null
+            || savedAlignmentRecord.reference_end != null;
+        const savedSliceLength = storedResult?.reference_sequence?.length
+            ?? (savedSliceEnd != null ? savedSliceEnd - savedSliceStart : null);
+        // Legacy records saved before slice bounds were split out overwrote storedResult.reference_start/end
+        // with the full-construct slice window; avoid adding savedSliceStart a second time on those records.
+        const storedCoordsAlreadyAbsolute = Boolean(
+            storedResult
+            && savedSliceStart > 0
+            && typeof storedResult.reference_start === 'number'
+            && typeof storedResult.reference_end === 'number'
+            && storedResult.reference_start >= savedSliceStart
+            && (
+                (savedSliceLength != null && storedResult.reference_end > savedSliceLength)
+                || (
+                    storedResult.slice_reference_start == null
+                    && savedSliceEnd != null
+                    && storedResult.reference_start === savedSliceStart
+                    && storedResult.reference_end === savedSliceEnd
+                )
+            ),
+        );
+        const savedBlockRefOffset = storedCoordsAlreadyAbsolute ? 0 : savedSliceStart;
+        const savedVariantRefOffset = savedSliceStart;
         const savedBlocks = storedResult
             ? alignmentBlocks(
                 storedResult,
                 70,
-                savedAlignmentRecord.reference_start == null && savedAlignmentRecord.reference_end == null
-                    ? storedResult.reference_sequence?.length
-                    : undefined,
+                !savedIsSliced ? storedResult.reference_sequence?.length : undefined,
             )
             : [];
+        const savedSpanStart = storedResult && typeof storedResult.reference_start === 'number'
+            ? savedBlockRefOffset + storedResult.reference_start
+            : null;
+        const savedSpanEnd = storedResult && typeof storedResult.reference_end === 'number'
+            ? savedBlockRefOffset + storedResult.reference_end
+            : null;
         return (
             <div className="space-y-4 p-3 text-sm" aria-label="Saved alignment record">
                 <div className="rounded-xl border border-amber-500/60 bg-amber-950/30 p-3">
@@ -622,6 +668,20 @@ export function AlignmentPanel({
                                 Ref: {savedAlignmentRecord.reference_name || savedAlignmentRecord.reference_sequence_id}
                                 {' '}vs Query: {savedAlignmentRecord.query_name || savedAlignmentRecord.query_sequence_id}
                             </div>
+                            {storedResult && savedSpanStart !== null && savedSpanEnd !== null && (
+                                <div className="mt-1 text-xs text-slate-400">
+                                    Ref {formatHalfOpenSpan(
+                                        savedSpanStart,
+                                        savedSpanEnd,
+                                        Boolean(storedResult.reference_wraps_origin) && !savedIsSliced,
+                                        !savedIsSliced ? storedResult.reference_sequence?.length : undefined,
+                                        Boolean(storedResult.reference_wraps_origin) && !savedIsSliced,
+                                    )}
+                                    {typeof storedResult.query_start === 'number' && typeof storedResult.query_end === 'number' && (
+                                        <> • Query {formatHalfOpenSpan(storedResult.query_start, storedResult.query_end)}</>
+                                    )}
+                                </div>
+                            )}
                             <div className="mt-1 text-xs text-slate-400">
                                 Saved {new Date(savedAlignmentRecord.created_at).toLocaleString()} · Operation <code>{savedAlignmentRecord.operation_id}</code>
                             </div>
@@ -685,7 +745,13 @@ export function AlignmentPanel({
                                             <span className="uppercase text-slate-500">{variant.type}</span>
                                         </div>
                                         <div className="mt-1 text-slate-400">
-                                            Ref {formatHalfOpenSpan(savedRefOffset + variant.start, savedRefOffset + variant.end, Boolean(variant.reference_wraps_origin))}
+                                            Ref {formatHalfOpenSpan(
+                                                savedVariantRefOffset + variant.start,
+                                                savedVariantRefOffset + variant.end,
+                                                Boolean(variant.reference_wraps_origin) && !savedIsSliced,
+                                                !savedIsSliced ? storedResult.reference_sequence?.length : undefined,
+                                                Boolean(storedResult.reference_wraps_origin) && !savedIsSliced,
+                                            )}
                                             {' '}• Query {formatHalfOpenSpan(variant.query_start, variant.query_end)}
                                         </div>
                                     </div>
@@ -699,9 +765,9 @@ export function AlignmentPanel({
                                 {savedBlocks.map((block) => (
                                     <div key={`${block.referenceStart}:${block.queryStart}`} className="space-y-1 rounded border border-slate-800 bg-slate-900/60 p-2">
                                         <div className="text-slate-300">
-                                            <span className="mr-3 inline-block w-20 text-slate-500">Ref {block.reference.replace(/-/g, '').length ? block.referenceStart + savedRefOffset + 1 : '—'}</span>
+                                            <span className="mr-3 inline-block w-20 text-slate-500">Ref {block.reference.replace(/-/g, '').length ? block.referenceStart + savedBlockRefOffset + 1 : '—'}</span>
                                             {block.reference}
-                                            <span className="ml-3 text-slate-500">{block.reference.replace(/-/g, '').length ? block.referenceEnd + savedRefOffset : '—'}</span>
+                                            <span className="ml-3 text-slate-500">{block.reference.replace(/-/g, '').length ? block.referenceEnd + savedBlockRefOffset : '—'}</span>
                                         </div>
                                         <div>
                                             <span className="mr-3 inline-block w-20 text-slate-600"> </span>
@@ -736,12 +802,19 @@ export function AlignmentPanel({
                     </p>
                 </div>
                 {sequencingEnabled !== false && ngsHandoffHref && (
-                    <a
-                        href={ngsHandoffHref}
-                        className="rounded border border-cyan-700/60 bg-cyan-950/40 px-2.5 py-1 text-xs font-medium text-cyan-200 hover:bg-cyan-900/50"
-                    >
-                        Compare in NGS
-                    </a>
+                    <div className="flex flex-wrap items-center gap-2">
+                        {isDirty && !readOnly && (
+                            <span className="text-xs text-amber-300">
+                                (unsaved edits — save first to compare latest)
+                            </span>
+                        )}
+                        <a
+                            href={ngsHandoffHref}
+                            className="rounded border border-cyan-700/60 bg-cyan-950/40 px-2.5 py-1 text-xs font-medium text-cyan-200 hover:bg-cyan-900/50"
+                        >
+                            Compare in NGS
+                        </a>
+                    </div>
                 )}
             </div>
 

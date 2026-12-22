@@ -13,7 +13,7 @@ import { CanvasBioLinterBar } from '../studio/CanvasBioLinterBar';
 import { CanvasSelectionHud } from '../studio/CanvasSelectionHud';
 import { PopOutStudioModal, type PopOutStudioTab } from '../studio/PopOutStudioModal';
 import { StudioSessionProvider, useStudioSession } from '../studio/StudioSessionContext';
-import type { ActivePanel, SavedAlignmentDetail, StaleSequenceConflict } from '../types';
+import type { ActivePanel, SavedAlignmentDetail } from '../types';
 import { MobileWorkspaceView } from './MobileWorkspaceView';
 import { SequenceLibrary } from './SequenceLibrary';
 import { useMolecularDeepLinksAndRestore } from './useMolecularDeepLinksAndRestore';
@@ -23,23 +23,19 @@ import { useSequenceShelfAndPersistence } from './useSequenceShelfAndPersistence
 import { useWorkspaceEditingAndAnnotations } from './useWorkspaceEditingAndAnnotations';
 import { useWorkspaceLayoutAndWorkups } from './useWorkspaceLayoutAndWorkups';
 import { useWorkspaceTabs } from './useWorkspaceTabs';
-import { ExactRevisionBanner, SequencingResultsBanner, WorkspaceTabs } from './WorkspaceChrome';
+import {
+    ExactRevisionBanner,
+    SequencingResultsBanner,
+    StaleEditConflictBanner,
+    WorkspaceNoticeBanner,
+    WorkspaceTabs,
+} from './WorkspaceChrome';
 import { isEmptyWorkspace } from './workspaceHelpers';
 import { NgsWorkupContinuation, WorkspaceOverlays } from './WorkspaceOverlays';
 import { WorkspaceToolPanels } from './WorkspaceToolPanels';
 
 const GoldenGateRetainedWorkspace = lazy(() => import('../panels/golden-gate/GoldenGateWorkflowWorkspace'));
 const GCContentTrack = lazy(() => import('../GCContentTrack').then(module => ({ default: module.GCContentTrack })));
-
-interface OptionalShelfExtensions {
-    staleConflict?: StaleSequenceConflict | null;
-    dismissStaleConflict?: () => void;
-    resolveStaleConflictSaveCopy?: () => Promise<boolean>;
-    resolveStaleConflictReloadLatest?: () => Promise<void>;
-    resolveStaleConflictOverwrite?: () => Promise<boolean>;
-    workspaceNotice?: { tone: 'info' | 'warning' | 'error'; message: string } | null;
-    dismissWorkspaceNotice?: () => void;
-}
 
 interface OptionalSavedAlignmentExtensions {
     savedAlignmentRecord?: SavedAlignmentDetail | null;
@@ -89,9 +85,9 @@ function MolBioWorkspaceInner() {
         tabs,
         saveSequence: shelf.saveSequence,
         primerTmSettings: layout.primerTmSettings,
+        onNotice: shelf.setWorkspaceNotice,
     });
 
-    const shelfExt = shelf as typeof shelf & OptionalShelfExtensions;
     const queryExt = query as typeof query & OptionalSavedAlignmentExtensions;
     const deepLinksExt = deepLinks as typeof deepLinks & OptionalSavedAlignmentExtensions;
     const savedAlignmentRecord = deepLinksExt.savedAlignmentRecord ?? queryExt.savedAlignmentRecord ?? null;
@@ -143,6 +139,20 @@ function MolBioWorkspaceInner() {
             studioSession.updateDraft(tabs.activeWorkspaceId, { alignDraft });
         },
         [studioSession.updateDraft, tabs.activeWorkspaceId],
+    );
+    const handleDigestExcludedChange = useCallback(
+        (digestExcludedKeys: string[]) => {
+            studioSession.updateDraft(tabs.activeWorkspaceId, { digestExcludedKeys });
+        },
+        [studioSession.updateDraft, tabs.activeWorkspaceId],
+    );
+    const activeTabRnaResult = (tabDraft.rnaResult as typeof tabs.rnaStructureResult | undefined) ?? tabs.rnaStructureResult;
+    const handleRnaResultChange = useCallback(
+        (result: typeof tabs.rnaStructureResult) => {
+            tabs.setRnaStructureResult(result);
+            studioSession.updateDraft(tabs.activeWorkspaceId, { rnaResult: result });
+        },
+        [studioSession.updateDraft, tabs.activeWorkspaceId, tabs.setRnaStructureResult],
     );
 
     const handleSelectPrimerStudioTab = useCallback((tabId: string) => {
@@ -458,50 +468,22 @@ function MolBioWorkspaceInner() {
                         />
                     )}
 
-                    {shelfExt.workspaceNotice && !layout.isViewerFullscreen && (
-                        <div
-                            role={shelfExt.workspaceNotice.tone === 'error' ? 'alert' : 'status'}
-                            className={`mx-3 mt-2 flex items-center justify-between gap-3 rounded border px-3 py-2 text-xs ${
-                                shelfExt.workspaceNotice.tone === 'error'
-                                    ? 'border-red-700 bg-red-950/40 text-red-200'
-                                    : shelfExt.workspaceNotice.tone === 'warning'
-                                        ? 'border-amber-700 bg-amber-950/40 text-amber-200'
-                                        : 'border-cyan-700 bg-cyan-950/40 text-cyan-200'
-                            }`}
-                        >
-                            <span>{shelfExt.workspaceNotice.message}</span>
-                            {shelfExt.dismissWorkspaceNotice && (
-                                <button type="button" onClick={shelfExt.dismissWorkspaceNotice} className="underline">Dismiss</button>
-                            )}
-                        </div>
+                    {shelf.workspaceNotice && !layout.isViewerFullscreen && (
+                        <WorkspaceNoticeBanner
+                            notice={shelf.workspaceNotice}
+                            onDismiss={shelf.dismissWorkspaceNotice}
+                        />
                     )}
 
-                    {shelfExt.staleConflict && !layout.isViewerFullscreen && (
-                        <div role="alert" className="mx-3 mt-2 space-y-2 rounded border border-amber-600 bg-amber-950/50 px-3 py-2 text-xs text-amber-100">
-                            <div className="font-semibold">{shelfExt.staleConflict.message}</div>
-                            <div className="flex flex-wrap gap-2">
-                                {shelfExt.resolveStaleConflictReloadLatest && (
-                                    <button type="button" onClick={() => void shelfExt.resolveStaleConflictReloadLatest!()} className="rounded border border-cyan-500 px-2.5 py-1 text-cyan-200 hover:bg-cyan-900/40">
-                                        Reload latest
-                                    </button>
-                                )}
-                                {shelfExt.resolveStaleConflictSaveCopy && (
-                                    <button type="button" onClick={() => void shelfExt.resolveStaleConflictSaveCopy!()} className="rounded border border-emerald-500 px-2.5 py-1 text-emerald-200 hover:bg-emerald-900/40">
-                                        Save as copy
-                                    </button>
-                                )}
-                                {shelfExt.resolveStaleConflictOverwrite && (
-                                    <button type="button" onClick={() => void shelfExt.resolveStaleConflictOverwrite!()} className="rounded border border-amber-500 px-2.5 py-1 text-amber-200 hover:bg-amber-900/40">
-                                        Overwrite anyway
-                                    </button>
-                                )}
-                                {shelfExt.dismissStaleConflict && (
-                                    <button type="button" onClick={shelfExt.dismissStaleConflict} className="rounded border border-slate-600 px-2.5 py-1 text-slate-300 hover:bg-slate-800">
-                                        Dismiss
-                                    </button>
-                                )}
-                            </div>
-                        </div>
+                    {shelf.staleConflict && !layout.isViewerFullscreen && (
+                        <StaleEditConflictBanner
+                            conflict={shelf.staleConflict}
+                            busy={shelf.loading}
+                            onSaveCopy={shelf.resolveStaleConflictSaveCopy}
+                            onReloadLatest={shelf.resolveStaleConflictReloadLatest}
+                            onOverwrite={shelf.resolveStaleConflictOverwrite}
+                            onDismiss={shelf.dismissStaleConflict}
+                        />
                     )}
 
                     {tabs.workspaceRestoreNotice && !layout.isViewerFullscreen && (
@@ -531,6 +513,7 @@ function MolBioWorkspaceInner() {
                             locationSearch={query.location.search}
                             ngsHandoffHref={ngsHandoffHref}
                             continuation={ngsWorkupContinuation}
+                            isDirty={tabs.isDirty}
                         />
                     )}
 
@@ -717,6 +700,8 @@ function MolBioWorkspaceInner() {
                     onDigestSelectionChange={restriction.handleRestrictionDigestSelection}
                     onSimulateDigest={restriction.runRestrictionDigest}
                     onAnalyzeAll={restriction.requestFullRestrictionAnalysis}
+                    initialExcluded={tabDraft.digestExcludedKeys}
+                    onExcludedChange={handleDigestExcludedChange}
                 />
             </PopOutStudioModal>
 
@@ -783,18 +768,18 @@ function MolBioWorkspaceInner() {
                 <div className="grid gap-4 @4xl:grid-cols-[minmax(320px,420px)_minmax(0,1fr)]">
                     <RnaStructurePanel
                         sequenceData={tabs.sequenceData}
-                        structureResult={tabs.rnaStructureResult}
+                        structureResult={activeTabRnaResult}
                         displayMode={tabs.rnaDisplayMode}
                         onDisplayModeChange={tabs.setRnaDisplayMode}
-                        onStructureResultChange={tabs.setRnaStructureResult}
+                        onStructureResultChange={handleRnaResultChange}
                         selectedTrackId={tabs.selectedRnaTrackId}
                         onSelectedTrackChange={tabs.setSelectedRnaTrackId}
                         onAnalysisTracksChange={editing.handleAnalysisTracksChange}
                     />
-                    {tabs.rnaStructureResult && (
+                    {activeTabRnaResult && (
                         <div className="min-h-[420px] overflow-hidden rounded-xl border border-slate-700 bg-slate-950/60">
                             <RnaStructureViewer
-                                result={tabs.rnaStructureResult}
+                                result={activeTabRnaResult}
                                 displayMode={tabs.rnaDisplayMode}
                                 evidenceTrack={tabs.selectedRnaEvidenceTrack}
                             />

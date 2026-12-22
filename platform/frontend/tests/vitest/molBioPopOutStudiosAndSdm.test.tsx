@@ -6,9 +6,16 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { api } from '../../src/lib/api';
 import type { SdmDesignResponse, SdmSaveResponse } from '../../src/lib/api/molbioSdm';
 import { PopOutStudioModal } from '../../src/components/MolBioToolkit/studio/PopOutStudioModal';
+import { CanvasSelectionHud } from '../../src/components/MolBioToolkit/studio/CanvasSelectionHud';
 import { StudioSessionProvider, useStudioSession } from '../../src/components/MolBioToolkit/studio/StudioSessionContext';
 import { CanvasBioLinterBar, scanInternalTypeIisSites } from '../../src/components/MolBioToolkit/studio/CanvasBioLinterBar';
 import { VirtualGelCanvas } from '../../src/components/MolBioToolkit/studio/VirtualGelCanvas';
+import { PrimerSequenceTab } from '../../src/components/MolBioToolkit/panels/primer/PrimerSequenceTab';
+import { PrimerQcTab } from '../../src/components/MolBioToolkit/panels/primer/PrimerQcAndLibraryTabs';
+import { GoldenGatePartsEditor } from '../../src/components/MolBioToolkit/panels/golden-gate/GoldenGatePartsEditor';
+import { GoldenGateFidelityResults } from '../../src/components/MolBioToolkit/panels/golden-gate/GoldenGateDesignResults';
+import { GoldenGateWorkflowControls, initialWorkflow, preparationChoices } from '../../src/components/MolBioToolkit/panels/golden-gate/GoldenGateWorkflowControls';
+import GoldenGateWorkflowWorkspace from '../../src/components/MolBioToolkit/panels/golden-gate/GoldenGateWorkflowWorkspace';
 import { MutagenesisPanel } from '../../src/components/MolBioToolkit/panels/MutagenesisPanel';
 import { DigestPanel } from '../../src/components/MolBioToolkit/panels/DigestPanel';
 import { PCRPanel } from '../../src/components/MolBioToolkit/panels/PCRPanel';
@@ -185,6 +192,59 @@ describe('Lane 1D: Pop-Out Studios, SDM UI, Canvas Linter, Virtual Gel & Panel F
             await act(async () => { toggle.click(); });
             const reopenedInput = document.body.querySelector<HTMLInputElement>('input[aria-label="Draft mutant name"]')!;
             expect(reopenedInput.value).toBe('pET28a_Y67H_draft');
+        } finally {
+            await act(async () => root.unmount());
+            host.remove();
+        }
+    });
+
+    it('supports extended optional per-tab draft slots in StudioSessionProvider', async () => {
+        const host = document.createElement('div');
+        document.body.append(host);
+        const root = createRoot(host);
+
+        function ExtendedDraftHarness() {
+            const session = useStudioSession();
+            const draft = session.getDraft('ws-ext');
+            return (
+                <div>
+                    <button
+                        type="button"
+                        data-testid="save-ext"
+                        onClick={() => session.updateDraft('ws-ext', {
+                            digestExcludedKeys: ['grp-1', 'grp-2'],
+                            cloningBasketDraft: { enzyme: 'BsaI', fragments: 3 },
+                            rnaResult: { mfe: -5.2 },
+                        })}
+                    >
+                        Save Extended
+                    </button>
+                    <div data-testid="ext-out">
+                        {JSON.stringify({
+                            digestExcludedKeys: draft.digestExcludedKeys,
+                            cloningBasketDraft: draft.cloningBasketDraft,
+                            rnaResult: draft.rnaResult,
+                        })}
+                    </div>
+                </div>
+            );
+        }
+
+        try {
+            await act(async () => {
+                root.render(
+                    <StudioSessionProvider>
+                        <ExtendedDraftHarness />
+                    </StudioSessionProvider>,
+                );
+            });
+            await act(async () => {
+                host.querySelector<HTMLButtonElement>('[data-testid="save-ext"]')!.click();
+            });
+            const parsed = JSON.parse(host.querySelector('[data-testid="ext-out"]')!.textContent || '{}');
+            expect(parsed.digestExcludedKeys).toEqual(['grp-1', 'grp-2']);
+            expect(parsed.cloningBasketDraft).toEqual({ enzyme: 'BsaI', fragments: 3 });
+            expect(parsed.rnaResult).toEqual({ mfe: -5.2 });
         } finally {
             await act(async () => root.unmount());
             host.remove();
@@ -698,6 +758,414 @@ describe('Lane 1D: Pop-Out Studios, SDM UI, Canvas Linter, Virtual Gel & Panel F
                 await new Promise((r) => setTimeout(r, 20));
             });
             expect(onStructureResultChange).not.toHaveBeenCalled();
+        } finally {
+            await act(async () => root.unmount());
+            queryClient.clear();
+            host.remove();
+            api.defaults.adapter = originalAdapter;
+        }
+    });
+
+    it('traps Tab/Shift+Tab keyboard focus inside PopOutStudioModal and renders sticky footer slot', async () => {
+        const host = document.createElement('div');
+        document.body.append(host);
+        const root = createRoot(host);
+
+        try {
+            await act(async () => {
+                root.render(
+                    <div>
+                        <button type="button" data-testid="outside-btn">Outside</button>
+                        <PopOutStudioModal
+                            open={true}
+                            studioId="primer"
+                            title="Primer Studio"
+                            onClose={vi.fn()}
+                            footer={(
+                                <div className="flex items-center justify-end gap-2">
+                                    <button type="button" data-testid="footer-save">Apply Changes</button>
+                                </div>
+                            )}
+                        >
+                            <input aria-label="First modal input" />
+                            <button type="button" data-testid="body-action">Run Check</button>
+                        </PopOutStudioModal>
+                    </div>,
+                );
+            });
+
+            const dialog = document.body.querySelector<HTMLDivElement>('[data-popout-studio="primer"]')!;
+            const footerEl = document.body.querySelector<HTMLElement>('[data-popout-studio-footer="primer"]');
+            expect(footerEl).not.toBeNull();
+            expect(footerEl!.className).toContain('shrink-0');
+            expect(footerEl!.className).toContain('border-t');
+            expect(footerEl!.textContent).toContain('Apply Changes');
+
+            const closeBtn = dialog.querySelector<HTMLButtonElement>('button[aria-label="Close Primer Studio"]')!;
+            const footerSaveBtn = dialog.querySelector<HTMLButtonElement>('[data-testid="footer-save"]')!;
+            const outsideBtn = host.querySelector<HTMLButtonElement>('[data-testid="outside-btn"]')!;
+
+            // Tab from the last focusable descendant (in footer) wraps cleanly to the first focusable descendant (Close button).
+            await act(async () => {
+                footerSaveBtn.focus();
+                window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+            });
+            expect(document.activeElement).toBe(closeBtn);
+
+            // Shift+Tab from the first focusable descendant wraps back to the last focusable descendant (footer button).
+            await act(async () => {
+                closeBtn.focus();
+                window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, bubbles: true, cancelable: true }));
+            });
+            expect(document.activeElement).toBe(footerSaveBtn);
+
+            // Tab when focus escapes outside pulls focus back inside the modal rather than leaving to background.
+            await act(async () => {
+                outsideBtn.focus();
+                window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+            });
+            expect(dialog.contains(document.activeElement)).toBe(true);
+            expect(document.activeElement).toBe(closeBtn);
+        } finally {
+            await act(async () => root.unmount());
+            host.remove();
+        }
+    });
+
+    it('computes IUPAC-weighted GC% and fetches debounced Biopython Tm_NN in CanvasSelectionHud', async () => {
+        const tmRequests: Array<{ url: string; body: Record<string, unknown> }> = [];
+        const originalAdapter = api.defaults.adapter;
+        api.defaults.adapter = async (config) => {
+            const url = String(config.url ?? '');
+            const body = config.data ? JSON.parse(String(config.data)) : {};
+            tmRequests.push({ url, body });
+            if (url === '/api/molbio/primer-tm/calculate') {
+                return {
+                    status: 200,
+                    statusText: 'OK',
+                    headers: {},
+                    config,
+                    data: [
+                        {
+                            sequence: 'ATGRYSNNCCGG',
+                            sequence_type: 'dna',
+                            length: 12,
+                            gc_percent: 58.3,
+                            tm: 61.4,
+                            algorithm: 'nn_santalucia_hicks_2004',
+                            algorithm_label: 'SantaLucia & Hicks 2004',
+                            salt_correction: 'owczarzy_2008',
+                            salt_correction_label: 'Owczarzy 2008',
+                            polymer_pairing: 'DNA/DNA',
+                            warnings: [],
+                        },
+                    ],
+                };
+            }
+            return { status: 200, statusText: 'OK', headers: {}, config, data: [] };
+        };
+
+        const host = document.createElement('div');
+        document.body.append(host);
+        const root = createRoot(host);
+
+        try {
+            // ATGRYSNNCCGG -> A(0)+T(0)+G(1)+R(0.5)+Y(0.5)+S(1)+N(0.5)+N(0.5)+C(1)+C(1)+G(1)+G(1) = 8 / 12 = 66.7%
+            const iupacSeq = 'ATGRYSNNCCGG';
+            await act(async () => {
+                root.render(
+                    <CanvasSelectionHud
+                        sequenceData={{
+                            name: 'IUPACTest',
+                            sequence: iupacSeq,
+                            circular: false,
+                            sequenceType: 'dna',
+                            features: [],
+                            primers: [],
+                        }}
+                        selection={{ start: 0, end: iupacSeq.length }}
+                        selectionLength={iupacSeq.length}
+                        hasRangeSelection={true}
+                        selectionCoordinateLabel="1..12"
+                        onOpenPanel={vi.fn()}
+                        onClearSelection={vi.fn()}
+                    />,
+                );
+            });
+
+            const hudRoot = host.querySelector<HTMLDivElement>('[data-canvas-selection-hud="true"]')!;
+            expect(hudRoot.className).toContain('sticky');
+            expect(hudRoot.className).toContain('bottom-0');
+            expect(hudRoot.className).toContain('z-20');
+            // IUPAC-weighted GC% must be 66.7% (canonical-only would have been 41.7%)
+            expect(hudRoot.textContent).toContain('GC 66.7%');
+            // Quick estimate displayed before debounce resolves
+            expect(hudRoot.textContent).toContain('Tm ~');
+
+            await vi.waitFor(() => {
+                expect(hudRoot.textContent).toContain('Tm_NN 61.4°C');
+            }, { timeout: 1500 });
+            expect(tmRequests.some((r) => r.url === '/api/molbio/primer-tm/calculate')).toBe(true);
+
+            // Selection >120 bp should keep quick estimate and NOT fire another Tm_NN request
+            const countBeforeLong = tmRequests.length;
+            const longSeq = 'ATGC'.repeat(35); // 140 bp
+            await act(async () => {
+                root.render(
+                    <CanvasSelectionHud
+                        sequenceData={{
+                            name: 'LongTest',
+                            sequence: longSeq,
+                            circular: false,
+                            sequenceType: 'dna',
+                            features: [],
+                            primers: [],
+                        }}
+                        selection={{ start: 0, end: longSeq.length }}
+                        selectionLength={longSeq.length}
+                        hasRangeSelection={true}
+                        selectionCoordinateLabel="1..140"
+                        onOpenPanel={vi.fn()}
+                        onClearSelection={vi.fn()}
+                    />,
+                );
+            });
+            await new Promise((r) => setTimeout(r, 320));
+            expect(tmRequests.length).toBe(countBeforeLong);
+            expect(hudRoot.textContent).toContain('Tm ~');
+            expect(hudRoot.textContent).not.toContain('Tm_NN');
+        } finally {
+            await act(async () => root.unmount());
+            host.remove();
+            api.defaults.adapter = originalAdapter;
+        }
+    });
+
+    it('disables Add Primer button with Adding… while PrimerSequenceTab addingPrimer is true', async () => {
+        const host = document.createElement('div');
+        document.body.append(host);
+        const root = createRoot(host);
+
+        const baseProps = {
+            selectedRegion: null,
+            unitLabel: 'bp',
+            newPrimerName: 'Fwd_1',
+            newPrimerSeq: 'ATGCGTACGTAGCTAGCTAG',
+            isReverse: false,
+            saveToLibrary: false,
+            cleanedDraftPrimer: 'ATGCGTACGTAGCTAGCTAG',
+            draftBinding: null,
+            draftTmLabel: 'Tm',
+            draftTmLoading: false,
+            draftTmResult: null,
+            draftTmWarnings: [],
+            draftQc: null,
+            qcRequestProfile: undefined,
+            selectionPrimerDraft: null,
+            tmSettings: DEFAULT_TM_SETTINGS,
+            primers: [],
+            hoveredPrimerId: null,
+            onSelectionAsPrimer: vi.fn(),
+            onNewPrimerNameChange: vi.fn(),
+            onNewPrimerSeqChange: vi.fn(),
+            onIsReverseChange: vi.fn(),
+            onSaveToLibraryChange: vi.fn(),
+            onAddPrimer: vi.fn(),
+            onHighlightPrimer: vi.fn(),
+            onHoverPrimer: vi.fn(),
+            onRemovePrimer: vi.fn(),
+        };
+
+        try {
+            await act(async () => {
+                root.render(<PrimerSequenceTab {...baseProps} addingPrimer={false} />);
+            });
+            const readyBtn = findButton(host, 'Add Primer');
+            expect(readyBtn).toBeDefined();
+            expect(readyBtn!.disabled).toBe(false);
+
+            await act(async () => {
+                root.render(<PrimerSequenceTab {...baseProps} addingPrimer={true} />);
+            });
+            const addingBtn = findButton(host, 'Adding…');
+            expect(addingBtn).toBeDefined();
+            expect(addingBtn!.disabled).toBe(true);
+        } finally {
+            await act(async () => root.unmount());
+            host.remove();
+        }
+    });
+
+    it('renders PrimerQcTab N×N Pair Compatibility Matrix and Golden Gate polish upgrades', async () => {
+        const host = document.createElement('div');
+        document.body.append(host);
+        const root = createRoot(host);
+        const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+        const originalAdapter = api.defaults.adapter;
+        api.defaults.adapter = async (config) => {
+            const url = String(config.url ?? '');
+            if (url.includes('/api/molbio/primer-tm/options')) {
+                return {
+                    status: 200,
+                    statusText: 'OK',
+                    headers: {},
+                    config,
+                    data: {
+                        algorithms: [],
+                        salt_corrections: [],
+                        defaults: { dna: DEFAULT_TM_SETTINGS, rna: DEFAULT_TM_SETTINGS },
+                    },
+                };
+            }
+            if (url.includes('/api/molbio/golden-gate/options')) {
+                return {
+                    status: 200,
+                    statusText: 'OK',
+                    headers: {},
+                    config,
+                    data: { enzymes: [], catalog: null, raw_design: null },
+                };
+            }
+            return { status: 200, statusText: 'OK', headers: {}, config, data: {} };
+        };
+
+        try {
+            const onEnzymeChange = vi.fn();
+            const enzymeChoices = [
+                { enzyme_id: 'BsaI-HFv2', catalog_id: 'rebase', catalog_sha256: 'abc' },
+                { enzyme_id: 'BsmBI-v2', catalog_id: 'rebase', catalog_sha256: 'abc' },
+                { enzyme_id: 'BbsI-HF', catalog_id: 'rebase', catalog_sha256: 'abc' },
+                { enzyme_id: 'SapI', catalog_id: 'rebase', catalog_sha256: 'abc' },
+            ];
+            const coreReq = {
+                schema_version: 'bms.golden-gate-design.v1' as const,
+                task: 'assemble_parts' as const,
+                sources: [{ id: 'src1', source: { kind: 'inline' as const, sequence: 'ATGCGTACGT', topology: 'circular' as const, features: [] } }],
+                parts: [],
+                target: { topology: 'circular' as const, display_origin: 0, exact_sequence: null },
+                enzyme: enzymeChoices[0],
+                primer_settings: DEFAULT_TM_SETTINGS,
+            };
+
+            await act(async () => {
+                root.render(
+                    <QueryClientProvider client={queryClient}>
+                        <div>
+                            <PrimerQcTab
+                                qcProfile={{
+                                    version: 'exact_match_v1',
+                                    binding_core_bases: 12,
+                                    shorter_primer_uses_whole_sequence: true,
+                                    hairpin_min_stem: 4,
+                                    hairpin_min_loop: 3,
+                                    hairpin_max_loop: 12,
+                                    moderate_complement_bases: 6,
+                                    strong_complement_bases: 8,
+                                    three_prime_warning_bases: 4,
+                                    hairpin_warning_stem_bases: 5,
+                                    three_prime_requires_both_ends: true,
+                                    template_scope: 'provided_template_only',
+                                }}
+                                qcError={null}
+                                qcLoading={false}
+                                sequenceQc={{
+                                    primers: [
+                                        { id: 'p1', name: 'Fwd_1', qc: { sequence: 'ATGCGTACGTACGTACGT', sequence_type: 'dna', length: 18, gc_percent: 50, max_self_complement: 3, three_prime_self_complement: 1, max_hairpin_stem: 0, binding_positions: [], warnings: [] } },
+                                        { id: 'p2', name: 'Rev_1', qc: { sequence: 'GCGCGCGCGCGCGCGCGC', sequence_type: 'dna', length: 18, gc_percent: 100, max_self_complement: 9, three_prime_self_complement: 5, max_hairpin_stem: 0, binding_positions: [], warnings: ['Strong self-complementarity'] } },
+                                    ],
+                                    pairwise: [
+                                        { left_id: 'p1', left_name: 'Fwd_1', right_id: 'p2', right_name: 'Rev_1', heterodimer_complement: 6, three_prime_heterodimer: 2, warnings: ['Moderate heterodimer'] },
+                                    ],
+                                }}
+                                primers={[]}
+                                tmSettings={DEFAULT_TM_SETTINGS}
+                            />
+                            <GoldenGatePartsEditor
+                                value={coreReq}
+                                onChange={onEnzymeChange}
+                                sourceChoices={[]}
+                                preparationChoices={preparationChoices}
+                                enzymeChoices={enzymeChoices}
+                                tmOptions={null}
+                            />
+                            <GoldenGateFidelityResults
+                                result={{
+                                    status: 'available',
+                                    f_set: 0.96,
+                                    dataset_id: 'pryor2020-s001',
+                                    metric_version: 'v1',
+                                    condition_use: 'reference',
+                                    scope: 'idealized',
+                                    caveats: [],
+                                    reasons: [],
+                                    junctions: ['GGAG'],
+                                    inventory: [],
+                                    inventory_complete: true,
+                                    unmodeled_inventory_instance_ids: [],
+                                    pair_observations: [
+                                        { a: 'GGAG', b: 'CTCC', observations: 980, watson_crick: true },
+                                        { a: 'GGAG', b: 'GGAG', observations: 20, watson_crick: false },
+                                    ],
+                                    per_junction: [
+                                        { representative: 'GGAG', complement: 'CTCC', correct_observations: 980, total_observations: 1000, probability: 0.98 },
+                                    ],
+                                }}
+                            />
+                            <GoldenGateWorkflowControls
+                                value={initialWorkflow('assemble_parts', coreReq)}
+                                onChange={vi.fn()}
+                                sourceChoices={[]}
+                                enzymes={enzymeChoices}
+                                datasets={[]}
+                                tmOptions={null}
+                            />
+                            <GoldenGateWorkflowWorkspace
+                                sequenceData={{ name: 'pTest', sequence: 'ATGCGTACGT', circular: true, sequenceType: 'dna', features: [], primers: [] }}
+                                options={null}
+                                onLoadProduct={vi.fn()}
+                            />
+                        </div>
+                    </QueryClientProvider>,
+                );
+            });
+
+            // Primer Pair Compatibility Matrix
+            const matrix = host.querySelector('[data-primer-qc-matrix="true"]');
+            expect(matrix).not.toBeNull();
+            expect(matrix!.querySelectorAll('[data-qc-status="clean"]').length).toBeGreaterThan(0);
+            expect(matrix!.querySelectorAll('[data-qc-status="warning"]').length).toBeGreaterThan(0);
+            expect(matrix!.querySelectorAll('[data-qc-status="risk"]').length).toBeGreaterThan(0);
+
+            // Golden Gate enzyme cards sync with enzyme state
+            const sapCard = host.querySelector<HTMLButtonElement>('[data-gg-enzyme-card="SapI"]');
+            expect(sapCard).not.toBeNull();
+            await act(async () => { sapCard!.click(); });
+            expect(onEnzymeChange).toHaveBeenCalled();
+            expect(onEnzymeChange.mock.calls[0][0].enzyme.enzyme_id).toBe('SapI');
+
+            // Golden Gate Pryor 2020 fidelity heatmap matrix
+            const fidelityMatrix = host.querySelector('[data-gg-fidelity-matrix="true"]');
+            expect(fidelityMatrix).not.toBeNull();
+            expect(fidelityMatrix!.querySelector('[data-fidelity-cell="diagonal"]')?.className).toContain('bg-emerald-');
+            expect(fidelityMatrix!.querySelector('[data-fidelity-cell="off-diagonal"]')?.className).toMatch(/bg-(amber|rose)-/);
+
+            // 3-step workflow indicator header
+            const steps = host.querySelector('[data-gg-workflow-steps="true"]');
+            expect(steps?.textContent).toContain('1. Target & Enzyme');
+            expect(steps?.textContent).toContain('2. Cuts & Domestication');
+            expect(steps?.textContent).toContain('3. Primers & Save');
+
+            // Collapsible secondary chips collapsed by default and toggle cleanly
+            const reactionChip = host.querySelector<HTMLButtonElement>('[data-gg-chip="reaction"]')!;
+            const batchChip = host.querySelector<HTMLButtonElement>('[data-gg-chip="batch"]')!;
+            const provenanceChip = host.querySelector<HTMLButtonElement>('[data-gg-chip="provenance"]')!;
+            expect(reactionChip.getAttribute('aria-expanded')).toBe('false');
+            expect(batchChip.getAttribute('aria-expanded')).toBe('false');
+            expect(provenanceChip.getAttribute('aria-expanded')).toBe('false');
+            expect(host.querySelector('[data-gg-section="provenance"]')).toBeNull();
+            await act(async () => { provenanceChip.click(); });
+            expect(provenanceChip.getAttribute('aria-expanded')).toBe('true');
+            expect(host.querySelector('[data-gg-section="provenance"]')).not.toBeNull();
         } finally {
             await act(async () => root.unmount());
             queryClient.clear();

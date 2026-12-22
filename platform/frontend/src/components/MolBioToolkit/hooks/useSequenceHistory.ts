@@ -58,7 +58,19 @@ function nextHistoryEntry(
 
 /** Apply saved metadata without replacing edits that followed submission. */
 export function reconcileSavedHistory(submitted: HistoryState, current: HistoryState, saved: SequenceData): HistoryState {
-    return { ...current, present: current === submitted ? saved : { ...current.present, version: saved.version } };
+    if (current === submitted) {
+        return { ...current, present: saved };
+    }
+    return {
+        ...current,
+        past: current.past.map((entry) => (entry === submitted.present ? saved : entry)),
+        present: {
+            ...current.present,
+            version: saved.version,
+            currentRevisionId: saved.currentRevisionId,
+        },
+        future: current.future.map((entry) => (entry === submitted.present ? saved : entry)),
+    };
 }
 
 export function createHistoryState(present: SequenceData, label = 'Load sequence'): HistoryState {

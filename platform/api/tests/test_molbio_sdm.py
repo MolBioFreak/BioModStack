@@ -377,3 +377,123 @@ async def test_sdm_save_persists_construct_primers_and_enforces_idempotency(sdm_
         primers = list((await session.scalars(select(Primer).where(Primer.target_sequence_id == seq.id))).all())
         assert len(primers) == 2
         assert await session.scalar(select(func.count()).select_from(MolecularOperation)) == 1
+
+
+@pytest.mark.asyncio
+async def test_sdm_feature_remapping_preserves_origin_wrapping_and_disruption_metadata(sdm_store):
+    factory, _ = sdm_store
+    app = _make_app(factory)
+    features_with_wrapping = [
+        *SAMPLE_FEATURES,
+        {
+            "id": "ori-wrap-fwd",
+            "name": "OriWrapFwd",
+            "type": "misc_feature",
+            "start": 290,
+            "end": 15,
+            "strand": 1,
+            "wraps_origin": True,
+        },
+        {
+            "id": "ori-wrap-rev",
+            "name": "OriWrapRev",
+            "type": "CDS",
+            "start": 285,
+            "end": 12,
+            "strand": -1,
+            "wraps_origin": True,
+            "segments": [{"start": 0, "end": 12}, {"start": 285, "end": 300}],
+            "qualifiers": {"translation": "MWRAP"},
+        },
+        {
+            "id": "mixed-comp",
+            "name": "MixedComp",
+            "type": "misc_feature",
+            "start": 5,
+            "end": 25,
+            "strand": 1,
+            "segments": [
+                {"start": 5, "end": 12, "strand": 1},
+                {"start": 18, "end": 25, "strand": -1},
+            ],
+        },
+    ]
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        # 1. Frameshift 1-bp deletion inside sfGFP (1-based pos 100 -> 0-based [99, 100))
+        del_res = await client.post(
+            "/api/molbio/sdm/design",
+            json={
+                "sequence": SAMPLE_PLASMID,
+                "is_circular": True,
+                "features": features_with_wrapping,
+                "strategy": "q5",
+                "edits": [{"kind": "deletion", "position_1based": 100, "end_1based": 100}],
+            },
+        )
+        # 2. Frameshift 1-bp insertion inside sfGFP (1-based pos 100)
+        ins_res = await client.post(
+            "/api/molbio/sdm/design",
+            json={
+                "sequence": SAMPLE_PLASMID,
+                "is_circular": True,
+                "features": features_with_wrapping,
+                "strategy": "q5",
+                "edits": [{"kind": "insertion", "position_1based": 100, "insert_bases": "A"}],
+            },
+        )
+        # 3. 5'-end truncation deletion removing first 4 bases of sfGFP ([30, 34))
+        trunc_res = await client.post(
+            "/api/molbio/sdm/design",
+            json={
+                "sequence": SAMPLE_PLASMID,
+                "is_circular": True,
+                "features": features_with_wrapping,
+                "strategy": "q5",
+                "edits": [{"kind": "deletion", "position_1based": 29, "end_1based": 34}],
+            },
+        )
+
+    assert del_res.status_code == 200, del_res.text
+    del_body = del_res.json()
+    del_feats = {f["name"]: f for f in del_body["remapped_features"]}
+    assert "OriWrapFwd" in del_feats
+    assert del_feats["OriWrapFwd"]["segments"] == [{"start": 289, "end": 299}, {"start": 0, "end": 15}]
+    assert del_feats["OriWrapFwd"]["strand"] == 1
+    assert (del_feats["OriWrapFwd"].get("provenance") or {}).get("mapping_status") is None
+    del_mut = del_body["mutant_sequence"]
+    assert "".join(del_mut[s["start"]:s["end"]] for s in del_feats["OriWrapFwd"]["segments"]) == (
+        SAMPLE_PLASMID[290:300] + SAMPLE_PLASMID[0:15]
+    )
+
+    assert "OriWrapRev" in del_feats
+    assert del_feats["OriWrapRev"]["segments"] == [{"start": 0, "end": 12}, {"start": 284, "end": 299}]
+    assert del_feats["OriWrapRev"]["strand"] == -1
+    assert del_feats["OriWrapRev"]["qualifiers"].get("translation") == "MWRAP"
+
+    assert "MixedComp" in del_feats
+    assert del_feats["MixedComp"]["segments"] == [
+        {"start": 5, "end": 12, "strand": 1},
+        {"start": 18, "end": 25, "strand": -1},
+    ]
+
+    del_cds = del_feats["sfGFP"]
+    assert del_cds["provenance"]["mapping_status"] == "disrupted"
+    assert "translation" not in del_cds["qualifiers"]
+    assert del_cds["qualifiers"]["codon_start"] == ["1"]
+
+    assert ins_res.status_code == 200, ins_res.text
+    ins_body = ins_res.json()
+    ins_feats = {f["name"]: f for f in ins_body["remapped_features"]}
+    assert ins_feats["OriWrapFwd"]["segments"] == [{"start": 291, "end": 301}, {"start": 0, "end": 15}]
+    assert ins_feats["sfGFP"]["provenance"]["mapping_status"] == "disrupted"
+    assert "translation" not in ins_feats["sfGFP"]["qualifiers"]
+    assert ins_feats["sfGFP"]["qualifiers"]["codon_start"] == ["1"]
+
+    assert trunc_res.status_code == 200, trunc_res.text
+    trunc_body = trunc_res.json()
+    trunc_feats = {f["name"]: f for f in trunc_body["remapped_features"]}
+    assert trunc_feats["OriWrapFwd"]["segments"] == [{"start": 284, "end": 294}, {"start": 0, "end": 15}]
+    assert trunc_feats["sfGFP"]["provenance"]["mapping_status"] == "truncated"
+    assert trunc_feats["sfGFP"]["qualifiers"]["codon_start"] == ["3"]
+    assert "translation" not in trunc_feats["sfGFP"]["qualifiers"]

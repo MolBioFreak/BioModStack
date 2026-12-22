@@ -25,6 +25,7 @@ export function PrimerSequenceTab({
     tmSettings,
     primers,
     hoveredPrimerId,
+    addingPrimer = false,
     onSelectionAsPrimer,
     onNewPrimerNameChange,
     onNewPrimerSeqChange,
@@ -53,6 +54,7 @@ export function PrimerSequenceTab({
     tmSettings: PrimerTmSettings;
     primers: Primer[];
     hoveredPrimerId: string | null;
+    addingPrimer?: boolean;
     onSelectionAsPrimer: (reverse: boolean) => void;
     onNewPrimerNameChange: (value: string) => void;
     onNewPrimerSeqChange: (value: string) => void;
@@ -169,11 +171,12 @@ export function PrimerSequenceTab({
                 <PrimerDuplexTm sequence={cleanedDraftPrimer} settings={tmSettings} />
 
                 <button
+                    type="button"
                     onClick={onAddPrimer}
-                    disabled={!newPrimerSeq || newPrimerSeq.length < 10}
+                    disabled={addingPrimer || !newPrimerSeq || newPrimerSeq.length < 10}
                     className="w-full py-1.5 bg-blue-600 hover:bg-blue-500 disabled:bg-slate-600 disabled:cursor-not-allowed rounded text-sm transition-colors"
                 >
-                    Add Primer
+                    {addingPrimer ? 'Adding…' : 'Add Primer'}
                 </button>
             </div>
 

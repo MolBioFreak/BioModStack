@@ -243,6 +243,8 @@ async def save_molecular_alignment(
         await session.rollback()
         raise HTTPException(status_code=409, detail="exact molecular revision snapshot is invalid")
 
+    reference_revision_id = reference.id
+    query_revision_id = query.id
     reference_name = (
         str(reference.snapshot.get("name") or "").strip()
         if isinstance(reference.snapshot, dict)
@@ -282,8 +284,11 @@ async def save_molecular_alignment(
             **result,
             "reference_name": reference_name,
             "query_name": query_name,
-            "reference_start": ref_start,
-            "reference_end": ref_end,
+            "slice_reference_start": ref_start,
+            "slice_reference_end": ref_end,
+            "scope": "selection" if ref_start is not None and ref_end is not None else "full",
+            "reference_revision_id": reference_revision_id,
+            "query_revision_id": query_revision_id,
         }
         await begin_immediate_molbio_write(session)
         # A concurrent identical save may have published while we computed.

@@ -38,7 +38,55 @@ export function GoldenGateWorkflowControls({ value: r, onChange, sourceChoices, 
  const fidelity = { ...r.fidelity, junctions: r.task === 'evaluate_overhangs' ? r.junctions : [], inventory: r.task === 'evaluate_overhangs' ? r.inventory : [], inventory_complete: r.task === 'evaluate_overhangs' && r.inventory_complete };
  const sourceUI = <details onToggle={e => setBrowse(e.currentTarget.open)}><summary>Browse saved source revisions / next-stage products</summary><Text label="Source library search" value={search} onChange={v => { setSearch(v); setPage(0); }} /><Choice label="Saved source sequence" value={sequenceId} values={['', ...(sequences.data ?? []).map(s => s.id)]} onChange={setSequenceId} />{sequences.data?.map(s => <p key={s.id}>{s.id}: {s.name}</p>)}<button disabled={!page} onClick={() => setPage(page - 1)}>Previous sources</button><button disabled={sequences.data?.length !== 50} onClick={() => setPage(page + 1)}>More sources</button>{(sequences.error || revisions.error) && <p role="alert">Could not read sources: {String(sequences.error || revisions.error)}</p>}</details>;
  const setPhysical = (patch: { reaction: AssembleTask['reaction'] }) => onChange({ ...r, ...patch } as WorkflowRequest);
+ const step1Ready = r.task === 'assemble_parts'
+  ? Boolean(r.enzyme.enzyme_id) && r.sources.length > 0
+  : r.task === 'split_target'
+   ? Boolean(r.enzyme.enzyme_id) && Boolean(r.target)
+   : r.task === 'evaluate_overhangs'
+    ? r.junctions.length > 0
+    : r.candidate_domain.length > 0;
+ const step2Ready = r.task === 'assemble_parts'
+  ? r.parts.length > 0 || r.domestication.length > 0 || digests.length > 0
+  : r.task === 'split_target'
+   ? r.windows.length > 0 || r.fixed_positions.length > 0 || r.fixed_overhangs.length > 0
+   : Boolean(r.fidelity.dataset_id);
+ const step3Ready = r.task === 'assemble_parts'
+  ? r.automatic_primers.length > 0 || Boolean(r.reaction) || digests.length > 0
+  : r.task === 'split_target'
+   ? Boolean(r.reaction) || r.preparation.kind === 'pcr'
+   : step1Ready && step2Ready;
+ const workflowSteps = [
+  { id: 'target-enzyme', label: '1. Target & Enzyme', done: step1Ready, active: !step1Ready },
+  { id: 'cuts-domestication', label: '2. Cuts & Domestication', done: step1Ready && step2Ready, active: step1Ready && !step2Ready },
+  { id: 'primers-save', label: '3. Primers & Save', done: step1Ready && step2Ready && step3Ready, active: step1Ready && step2Ready && !step3Ready },
+ ];
  return <div className="space-y-3">
+ <ol
+  aria-label="Golden Gate workflow progress"
+  data-gg-workflow-steps="true"
+  className="flex flex-wrap items-center gap-2 rounded-lg border border-slate-700/80 bg-slate-900/60 px-3 py-2 text-xs"
+ >
+  {workflowSteps.map((step, index) => (
+   <li key={step.id} className="inline-flex items-center gap-2">
+    <span
+     data-gg-step={step.id}
+     data-gg-step-state={step.done ? 'complete' : step.active ? 'active' : 'upcoming'}
+     className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 transition-colors ${
+      step.done
+       ? 'border-emerald-500/45 bg-emerald-500/15 text-emerald-200'
+       : step.active
+        ? 'border-cyan-400/55 bg-cyan-500/15 font-medium text-cyan-100'
+        : 'border-slate-700 bg-slate-800/70 text-slate-400'
+     }`}
+    >
+     {step.label}
+    </span>
+    {index < workflowSteps.length - 1 && (
+     <span aria-hidden="true" className="text-slate-500">→</span>
+    )}
+   </li>
+  ))}
+ </ol>
  {(r.task === 'assemble_parts' || r.task === 'split_target') && sourceUI}
  {r.task === 'assemble_parts' && <GoldenGatePartsEditor digests={digests} value={r} onChange={core => onChange({ ...r, ...core })} sourceChoices={choices} enzymeChoices={enzymes} preparationChoices={preparationChoices} tmOptions={tmOptions} />}
  {r.task === 'split_target' && <>

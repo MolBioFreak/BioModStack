@@ -25,6 +25,98 @@ import type { useWorkspaceTabs } from './useWorkspaceTabs';
 import { sequencePayloadFromData } from './workspaceHelpers';
 import { parseBrowserSequenceFile } from './workspaceImportExport';
 
+function normalizeImportDescription(value: string | null | undefined): string {
+    return (value ?? '').trim().replace(/\s+/g, ' ').replace(/\.$/, '');
+}
+
+function importIntentKeyParts(fileName: string, fileText: string, topology: ImportTopology): {
+    signature: string;
+    hashTag: string;
+} {
+    let h1 = 0x811c9dc5;
+    let h2 = 0x01000193;
+    for (let i = 0; i < fileText.length; i += 1) {
+        const ch = fileText.charCodeAt(i);
+        h1 = Math.imul(h1 ^ ch, 0x01000193);
+        h2 = Math.imul(h2 ^ ((ch + i) & 0xffff), 0x85ebca6b);
+    }
+    const hashTag = `${(h1 >>> 0).toString(36)}-${(h2 >>> 0).toString(36)}`;
+    const prefix = fileText.slice(0, 64);
+    const suffix = fileText.slice(-64);
+    return {
+        signature: `${fileName}|${topology}|${fileText.length}|${hashTag}|${prefix}|${suffix}`,
+        hashTag,
+    };
+}
+
+function extractImportedMetadataForReuseCheck(
+    fileName: string,
+    fileText: string,
+    topology: ImportTopology,
+): {
+    format: 'genbank' | 'fasta';
+    name: string;
+    description: string | null;
+    fullHeader?: string;
+    isCircular: boolean;
+} {
+    const isGenBank = /\.(gb|gbk|gbff|genbank)$/i.test(fileName);
+    if (isGenBank) {
+        const locusMatch = fileText.match(/^LOCUS\s+(\S+)(.*)$/im);
+        const name = locusMatch?.[1]?.trim() || fileName.replace(/\.[^.]+$/, '');
+        const locusCircular = Boolean(locusMatch && /\bcircular\b/i.test(locusMatch[0]));
+        const isCircular = topology === 'circular' ? true : topology === 'linear' ? false : locusCircular;
+        const defMatch = fileText.match(/^DEFINITION\s+([^\r\n]+(?:\r?\n[ \t]+[^\r\n]+)*)/im);
+        const description = defMatch ? defMatch[1].replace(/\r?\n[ \t]+/g, ' ').trim() : null;
+        return { format: 'genbank', name, description, isCircular };
+    }
+    const fastaMatch = fileText.match(/^>\s*([^\r\n]*)/m);
+    const fullHeader = fastaMatch?.[1]?.trim() ?? '';
+    const firstSpace = fullHeader.search(/\s/);
+    const name = (firstSpace === -1 ? fullHeader : fullHeader.slice(0, firstSpace)).trim() || fileName.replace(/\.[^.]+$/, '');
+    const descriptionRest = firstSpace === -1 ? '' : fullHeader.slice(firstSpace).trim();
+    const isCircular = topology === 'circular';
+    return {
+        format: 'fasta',
+        name,
+        description: descriptionRest || null,
+        fullHeader,
+        isCircular,
+    };
+}
+
+function reusedRecordMetadataDiffs(
+    fileName: string,
+    fileText: string,
+    topology: ImportTopology,
+    reused: SequenceData,
+): string[] {
+    const imported = extractImportedMetadataForReuseCheck(fileName, fileText, topology);
+    const diffs: string[] = [];
+    if (imported.name && reused.name && imported.name !== reused.name) {
+        diffs.push('name');
+    }
+    const reusedDesc = normalizeImportDescription(reused.description);
+    if (imported.format === 'genbank') {
+        const importedDesc = normalizeImportDescription(imported.description);
+        if (imported.description !== null && importedDesc !== reusedDesc) {
+            diffs.push('description');
+        }
+    } else if (imported.description !== null) {
+        const importedRest = normalizeImportDescription(imported.description);
+        const importedFull = normalizeImportDescription(imported.fullHeader);
+        if (reusedDesc !== importedFull && reusedDesc !== importedRest) {
+            diffs.push('description');
+        }
+    } else if (reusedDesc && reusedDesc !== normalizeImportDescription(imported.name)) {
+        diffs.push('description');
+    }
+    if (imported.isCircular !== Boolean(reused.circular)) {
+        diffs.push('topology');
+    }
+    return diffs;
+}
+
 export function useSequenceShelfAndPersistence(
     query: ReturnType<typeof useMolecularQuery>,
     tabs: ReturnType<typeof useWorkspaceTabs>,
@@ -44,6 +136,7 @@ export function useSequenceShelfAndPersistence(
     const dismissStaleConflict = useCallback(() => setStaleConflict(null), []);
     const dismissWorkspaceNotice = useCallback(() => setWorkspaceNotice(null), []);
     const savingWorkspacesRef = useRef<Set<string>>(new Set());
+    const pendingImportKeysRef = useRef<Map<string, string>>(new Map());
 
     const [library, setLibrary] = useState<{ scope: string; items: NucleotideSequenceListItem[] }>({
         scope: query.libraryScope,
@@ -164,6 +257,24 @@ export function useSequenceShelfAndPersistence(
         return () => { cancelled = true; };
     }, [demoRequested, setWorkspaceRestoreNotice]);
 
+    const openWorkspaceWithBase = useCallback((nextSequence: SequenceData, options?: {
+        sequenceId?: string | null;
+        dirty?: boolean;
+        label?: string;
+    }) => {
+        openWorkspace(nextSequence, options);
+        const sequenceId = options?.sequenceId || null;
+        if (!sequenceId) return;
+        const tabId = molecularWorkspaceId(sequenceId);
+        const baseVersion = nextSequence.version ?? null;
+        const baseRevisionId = nextSequence.currentRevisionId ?? null;
+        setWorkspaceTabs((current) => current.map((tab) => (
+            tab.id === tabId && !tab.exactMolecularRevision
+                ? { ...tab, baseVersion, baseRevisionId }
+                : tab
+        )));
+    }, [openWorkspace, setWorkspaceTabs]);
+
     const loadSequence = useCallback(async (id: string, options?: { forceReload?: boolean }): Promise<boolean> => {
         const loadToken = beginSequenceLoad();
         invalidateGetSequence();
@@ -181,11 +292,11 @@ export function useSequenceShelfAndPersistence(
             approveMolecularOpenRequest({ kind: 'current', sequenceId: id });
             updateQueryParams({ molbio_sequence_id: id, molbio_revision_id: null });
         }
-        openWorkspace(converted, { sequenceId: id, dirty: false, label: `Open ${seq.name}` });
+        openWorkspaceWithBase(converted, { sequenceId: id, dirty: false, label: `Open ${seq.name}` });
         return true;
     }, [
         activateWorkspaceImmediately, approveMolecularOpenRequest, beginSequenceLoad, getSequence,
-        invalidateGetSequence, isSequenceLoadCurrent, markLocalMolecularNavigation, openWorkspace,
+        invalidateGetSequence, isSequenceLoadCurrent, markLocalMolecularNavigation, openWorkspaceWithBase,
         requestedMolecularRevisionId, requestedMolecularSequenceId, updateQueryParams, workspaceTabs,
     ]);
 
@@ -195,12 +306,12 @@ export function useSequenceShelfAndPersistence(
     }, [activeExactMolecularRevision?.sequence_id, loadSequence, requestedMolecularSequenceId]);
 
     const loadDemo = useCallback((demo: SequenceData) => {
-        openWorkspace({
+        openWorkspaceWithBase({
             ...demo,
             features: normalizeFeatureList(demo.features || []),
             analysisTracks: demo.analysisTracks || [],
         }, { sequenceId: null, dirty: false, label: `Open demo ${demo.name}` });
-    }, [openWorkspace]);
+    }, [openWorkspaceWithBase]);
 
     const handlePasteSequence = useCallback((data: {
         name: string;
@@ -213,7 +324,7 @@ export function useSequenceShelfAndPersistence(
         if (isExactAuthorityNow()) return;
         const moleculeStrandedness = data.moleculeStrandedness ?? (data.sequenceType === 'rna' ? 'single' : 'double');
         const moleculeOrientation = moleculeStrandedness === 'double' ? 'not_applicable' : 'unknown';
-        openWorkspace({
+        openWorkspaceWithBase({
             name: data.name,
             description: data.description,
             sequence: data.sequence,
@@ -227,7 +338,7 @@ export function useSequenceShelfAndPersistence(
             translations: [],
             analysisTracks: [],
         }, { sequenceId: null, dirty: true, label: `Create ${data.name}` });
-    }, [isExactAuthorityNow, openWorkspace]);
+    }, [isExactAuthorityNow, openWorkspaceWithBase]);
 
     const handleOpenPrimerAsConstruct = useCallback((data: {
         name: string; sequence: string; sequenceType?: 'dna' | 'rna'; description?: string;
@@ -262,14 +373,23 @@ export function useSequenceShelfAndPersistence(
                 }
                 const fragment = typeof saved?.sequence === 'string' ? digestFragmentFromImport(saved, saved.sequence) : undefined;
                 if (fragment) {
-                    openWorkspace({ ...saved, circular: false, features: saved.features || [], primers: saved.primers || [], translations: [], analysisTracks: [], digestFragment: fragment }, {
+                    openWorkspaceWithBase({ ...saved, circular: false, features: saved.features || [], primers: saved.primers || [], translations: [], analysisTracks: [], digestFragment: fragment }, {
                         sequenceId: null, dirty: false, label: `Import ${saved.name}`,
                     });
                     return;
                 }
             }
             if (canImportViaServer(file.name, fileText)) {
-                const idempotencyKey = `molbio-import-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+                const { signature, hashTag } = importIntentKeyParts(file.name, fileText, topology);
+                let idempotencyKey = pendingImportKeysRef.current.get(signature);
+                if (!idempotencyKey) {
+                    idempotencyKey = `molbio-import-${hashTag}-${Date.now().toString(36)}`;
+                    pendingImportKeysRef.current.set(signature, idempotencyKey);
+                    if (pendingImportKeysRef.current.size > 32) {
+                        const oldest = pendingImportKeysRef.current.keys().next().value;
+                        if (oldest !== undefined) pendingImportKeysRef.current.delete(oldest);
+                    }
+                }
                 try {
                     const served = await importViaServer(file, fileText, topology, { idempotencyKey });
                     if (!ownsCompletion()) return;
@@ -280,12 +400,21 @@ export function useSequenceShelfAndPersistence(
                         });
                         return;
                     }
-                    openWorkspace(served.data, { sequenceId: served.sequenceId, dirty: served.needsSave, label: `Import and save ${served.data.name}` });
+                    pendingImportKeysRef.current.delete(signature);
+                    openWorkspaceWithBase(served.data, { sequenceId: served.sequenceId, dirty: served.needsSave, label: `Import and save ${served.data.name}` });
                     if (served.reusedExistingRevision) {
-                        setWorkspaceNotice({
-                            tone: 'info',
-                            message: `Opened existing matching construct "${served.data.name}" instead of creating a duplicate.`,
-                        });
+                        const metadataDiffs = reusedRecordMetadataDiffs(file.name, fileText, topology, served.data);
+                        if (metadataDiffs.length > 0) {
+                            setWorkspaceNotice({
+                                tone: 'warning',
+                                message: `Reused existing identical construct "${served.data.name}" without overwriting its metadata (${metadataDiffs.join(', ')} differed from the imported file).`,
+                            });
+                        } else {
+                            setWorkspaceNotice({
+                                tone: 'info',
+                                message: `Opened existing matching construct "${served.data.name}" instead of creating a duplicate.`,
+                            });
+                        }
                     } else {
                         setWorkspaceNotice(null);
                     }
@@ -310,14 +439,14 @@ export function useSequenceShelfAndPersistence(
             const savedImport = await createSequence(sequencePayloadFromData(parsed.data));
             if (!ownsCompletion()) return;
             if (savedImport && !isExactAuthorityNow()) {
-                openWorkspace(sequenceDataFromApiRecord(savedImport), {
+                openWorkspaceWithBase(sequenceDataFromApiRecord(savedImport), {
                     sequenceId: savedImport.id, dirty: false, label: `Import and save ${savedImport.name}`,
                 });
                 setWorkspaceNotice(null);
                 await loadLibrary();
                 return;
             }
-            openWorkspace(parsed.data, { sequenceId: null, dirty: true, label: `Import ${parsed.data.name}` });
+            openWorkspaceWithBase(parsed.data, { sequenceId: null, dirty: true, label: `Import ${parsed.data.name}` });
             setWorkspaceNotice({
                 tone: 'warning',
                 message: 'Imported into the editor, but saving to the construct library failed. Use Save after checking the API status.',
@@ -329,7 +458,7 @@ export function useSequenceShelfAndPersistence(
                 message: `Failed to parse file: ${err instanceof Error ? err.message : 'Unknown error'}`,
             });
         }
-    }, [approveMolecularOpenRequest, captureEditableOwner, createSequence, isExactAuthorityNow, loadLibrary, openWorkspace, setWorkspaceRestoreNotice, updateQueryParams]);
+    }, [approveMolecularOpenRequest, captureEditableOwner, createSequence, isExactAuthorityNow, loadLibrary, openWorkspaceWithBase, setWorkspaceRestoreNotice, updateQueryParams]);
 
     const saveWorkspace = useCallback(async (
         targetWorkspaceId: string,
@@ -353,10 +482,10 @@ export function useSequenceShelfAndPersistence(
             if (target.sequenceId) {
                 const expectedVersion = overrideExpected
                     ? (overrideExpected.expectedVersion ?? undefined)
-                    : (targetData.version ?? undefined);
+                    : (target.baseVersion ?? targetData.version ?? undefined);
                 const expectedRevisionId = overrideExpected
                     ? (overrideExpected.expectedRevisionId ?? undefined)
-                    : (targetData.currentRevisionId ?? undefined);
+                    : (target.baseRevisionId ?? targetData.currentRevisionId ?? undefined);
                 const checked = await updateSequenceChecked(
                     target.sequenceId,
                     {
@@ -401,7 +530,9 @@ export function useSequenceShelfAndPersistence(
                     dirty: !unchanged,
                     historyState: savedHistory,
                     sequenceType: savedHistory.present.sequenceType,
-                    savedPresent: unchanged ? savedHistory.present : null,
+                    savedPresent: savedData,
+                    baseVersion: savedData.version ?? null,
+                    baseRevisionId: savedData.currentRevisionId ?? null,
                 }
                 : tab));
             if (stillActive) {
@@ -435,7 +566,7 @@ export function useSequenceShelfAndPersistence(
             return false;
         }
         setStaleConflict(null);
-        openWorkspace(sequenceDataFromApiRecord(created), {
+        openWorkspaceWithBase(sequenceDataFromApiRecord(created), {
             sequenceId: created.id,
             dirty: false,
             label: `Save copy ${created.name}`,
@@ -443,7 +574,7 @@ export function useSequenceShelfAndPersistence(
         setWorkspaceNotice({ tone: 'info', message: `Saved your edits as a new construct "${created.name}".` });
         void loadLibrary();
         return true;
-    }, [createSequence, getLatestWorkspaceState, loadLibrary, openWorkspace, staleConflict]);
+    }, [createSequence, getLatestWorkspaceState, loadLibrary, openWorkspaceWithBase, staleConflict]);
 
     const resolveStaleConflictReloadLatest = useCallback(async (): Promise<void> => {
         if (!staleConflict) return;
@@ -453,13 +584,13 @@ export function useSequenceShelfAndPersistence(
             return;
         }
         setStaleConflict(null);
-        openWorkspace(sequenceDataFromApiRecord(seq), {
+        openWorkspaceWithBase(sequenceDataFromApiRecord(seq), {
             sequenceId: seq.id,
             dirty: false,
             label: `Reload latest ${seq.name}`,
         });
         setWorkspaceNotice({ tone: 'info', message: `Reloaded latest version of "${seq.name}".` });
-    }, [getSequence, openWorkspace, staleConflict]);
+    }, [getSequence, openWorkspaceWithBase, staleConflict]);
 
     const resolveStaleConflictOverwrite = useCallback(async (): Promise<boolean> => {
         if (!staleConflict) return false;
@@ -516,9 +647,9 @@ export function useSequenceShelfAndPersistence(
 
     const handleLoadAssemblyProduct = useCallback((product: SequenceData, savedSequenceId?: string | null) => {
         if (isExactAuthorityNow()) return;
-        openWorkspace(product, { sequenceId: savedSequenceId || null, dirty: !savedSequenceId, label: `Open ${product.name}` });
+        openWorkspaceWithBase(product, { sequenceId: savedSequenceId || null, dirty: !savedSequenceId, label: `Open ${product.name}` });
         if (savedSequenceId) void loadLibrary();
-    }, [isExactAuthorityNow, loadLibrary, openWorkspace]);
+    }, [isExactAuthorityNow, loadLibrary, openWorkspaceWithBase]);
 
     const handleDeleteFromShelf = useCallback((id: string) => {
         invalidateGetSequence();
@@ -536,7 +667,7 @@ export function useSequenceShelfAndPersistence(
         saveWorkspace, saveSequence, completeWorkspaceTransition,
         staleConflict, dismissStaleConflict,
         resolveStaleConflictSaveCopy, resolveStaleConflictReloadLatest, resolveStaleConflictOverwrite,
-        workspaceNotice, dismissWorkspaceNotice,
+        workspaceNotice, setWorkspaceNotice, dismissWorkspaceNotice,
         activateWorkspace, closeWorkspace, guardedLoadSequence, guardedLoadDemo,
         handleLoadAssemblyProduct, handleDeleteFromShelf,
     };

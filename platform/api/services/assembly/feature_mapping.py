@@ -52,28 +52,40 @@ def map_features(features: list[Feature], parent: Material, positions: Sequence[
         if coordinate is not None:
             lookup.setdefault(coordinate, []).append(out)
     mapped = []
+    n_parent = len(parent.sequence)
+    n_out = len(positions)
     for feature in features:
         # Ordered location parts, each traversed biologically on its own strand.
         # Reverse orientation must not swap exons.
         chunks = []
-        for segment in feature.segments:
+        chunk_seg_indices = []
+        for seg_idx, segment in enumerate(feature.segments):
             coordinates = region_positions(segment, parent)
             if segment.wraps_origin:
-                split = len(parent.sequence) - segment.start
+                split = n_parent - segment.start
                 pair = (
                     (coordinates[split:], coordinates[:split])
                     if feature.strand == -1
                     else (coordinates[:split], coordinates[split:])
                 )
                 chunks.extend(pair)
+                chunk_seg_indices.extend([seg_idx, seg_idx])
             else:
                 chunks.append(coordinates)
-        original = [p for chunk in chunks for p in (reversed(chunk) if feature.strand == -1 else chunk)]
+                chunk_seg_indices.append(seg_idx)
+        original: list[int] = []
+        original_seg_idx: list[int] = []
+        for chunk, seg_idx in zip(chunks, chunk_seg_indices):
+            ordered = reversed(chunk) if feature.strand == -1 else chunk
+            for p in ordered:
+                original.append(p)
+                original_seg_idx.append(seg_idx)
         retained_indices = [i for i, p in enumerate(original) if p in lookup]
         retained = list(dict.fromkeys(out for i in retained_indices for out in lookup[original[i]]))
         if not retained:
             continue
         direction = (feature.strand or 1) * strand
+        parent_step = -1 if feature.strand == -1 else 1
         segments = []
         start = previous = retained[0]
         for coordinate in retained[1:]:
@@ -82,9 +94,36 @@ def map_features(features: list[Feature], parent: Material, positions: Sequence[
                 start = coordinate
             previous = coordinate
         segments.append(Region(start=min(start, previous), end=max(start, previous) + 1))
-        intact = len(retained_indices) == len(original)
+        internal_insertion = False
+        if n_out > 0 and len(retained_indices) > 1:
+            for idx_a, idx_b in zip(retained_indices, retained_indices[1:]):
+                if idx_b != idx_a + 1:
+                    continue
+                same_span = original_seg_idx[idx_a] == original_seg_idx[idx_b] or (
+                    parent.topology == "circular"
+                    and (original[idx_a] + parent_step) % n_parent == original[idx_b]
+                )
+                if not same_span:
+                    continue
+                outs_a = lookup[original[idx_a]]
+                outs_b = lookup[original[idx_b]]
+                if not any(
+                    (ob == oa + direction)
+                    or (parent.topology == "circular" and (oa + direction) % n_out == ob)
+                    for oa in outs_a
+                    for ob in outs_b
+                ):
+                    internal_insertion = True
+                    break
+        intact = len(retained_indices) == len(original) and not internal_insertion
         internal_loss = any(b != a + 1 for a, b in zip(retained_indices, retained_indices[1:]))
-        status = feature.status if intact else "disrupted" if internal_loss or feature.status == "disrupted" else "truncated"
+        status = (
+            feature.status
+            if intact
+            else "disrupted"
+            if internal_loss or internal_insertion or feature.status == "disrupted"
+            else "truncated"
+        )
         qualifiers = dict(feature.qualifiers)
         codon_start = feature.codon_start
         if feature.type == "CDS" and not intact:
@@ -118,7 +157,9 @@ def stored_to_features(stored: Sequence[dict[str, Any]] | None) -> list[Feature]
     """Stored dicts carry ordered segments; internal ids are the list index."""
     out: list[Feature] = []
     for index, value in enumerate(stored or []):
-        segments = value.get("segments") or [{"start": value["start"], "end": value["end"]}]
+        segments = value.get("segments") or [
+            {"start": value["start"], "end": value["end"], "wraps_origin": bool(value.get("wraps_origin", False))}
+        ]
         qualifiers = value.get("qualifiers")
         if qualifiers is None:
             qualifiers = value.get("notes") if isinstance(value.get("notes"), dict) else {}

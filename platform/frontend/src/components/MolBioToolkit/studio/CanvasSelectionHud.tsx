@@ -1,6 +1,7 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
+import { api, type PrimerTmResult } from '../../../lib/api';
 import type { ActivePanel, SelectionInfo, SequenceData } from '../types';
-import { sequenceUnitLabel } from '../utils/nucleotides';
+import { calculateGcPercentPrecise, cleanNucleotideSequence, sequenceUnitLabel } from '../utils/nucleotides';
 
 export interface CanvasSelectionHudProps {
     sequenceData: SequenceData;
@@ -50,19 +51,14 @@ function computeSelectionMetrics(subseq: string): { gcPct: number; quickTm: numb
     const upper = subseq.toUpperCase();
     const len = upper.length;
     if (len === 0) return { gcPct: 0, quickTm: null, aaCount: 0 };
-    let gc = 0;
-    let at = 0;
-    for (let i = 0; i < len; i += 1) {
-        const ch = upper[i];
-        if (ch === 'G' || ch === 'C') gc += 1;
-        else if (ch === 'A' || ch === 'T' || ch === 'U') at += 1;
-    }
-    const gcPct = (gc / len) * 100;
+    const gcPct = calculateGcPercentPrecise(upper);
+    const gcWeight = (gcPct / 100) * len;
+    const atWeight = Math.max(0, len - gcWeight);
     let quickTm: number | null = null;
     if (len > 0 && len <= 10000) {
         quickTm = len < 14
-            ? 2 * at + 4 * gc
-            : 64.9 + (41 * (gc - 16.4)) / len;
+            ? 2 * atWeight + 4 * gcWeight
+            : 64.9 + (41 * (gcWeight - 16.4)) / len;
     }
     return {
         gcPct,
@@ -82,15 +78,65 @@ export function CanvasSelectionHud({
     onClearSelection,
 }: CanvasSelectionHudProps) {
     const [copyNotice, setCopyNotice] = useState<string | null>(null);
+    const [nnTmState, setNnTmState] = useState<{ key: string; tm: number; algorithmLabel?: string } | null>(null);
     const isRna = sequenceData.sequenceType === 'rna';
-    const unitLabel = sequenceUnitLabel(isRna ? 'rna' : 'dna');
+    const sequenceType: 'dna' | 'rna' = isRna ? 'rna' : 'dna';
+    const unitLabel = sequenceUnitLabel(sequenceType);
 
     const selectedSubseq = useMemo(
         () => (hasRangeSelection ? extractSelectedSequence(sequenceData.sequence, selection, sequenceData.circular) : ''),
         [hasRangeSelection, selection, sequenceData.circular, sequenceData.sequence],
     );
 
+    const cleanedSubseq = useMemo(() => cleanNucleotideSequence(selectedSubseq), [selectedSubseq]);
     const metrics = useMemo(() => computeSelectionMetrics(selectedSubseq), [selectedSubseq]);
+
+    const tmQueryKey = hasRangeSelection && cleanedSubseq.length >= 6 && cleanedSubseq.length <= 120
+        ? `${sequenceType}:${cleanedSubseq}`
+        : '';
+
+    useEffect(() => {
+        if (!tmQueryKey) return;
+        let cancelled = false;
+        const controller = new AbortController();
+        const timer = window.setTimeout(() => {
+            void api.post<PrimerTmResult[]>(
+                '/api/molbio/primer-tm/calculate',
+                {
+                    schema_version: 'primer-tm-batch-v1',
+                    primers: [
+                        {
+                            schema_version: 'primer-tm-input-v1',
+                            sequence: cleanedSubseq,
+                            sequence_type: sequenceType,
+                        },
+                    ],
+                },
+                { signal: controller.signal },
+            )
+                .then((response) => {
+                    if (cancelled || controller.signal.aborted) return;
+                    const first = Array.isArray(response.data) ? response.data[0] : null;
+                    if (first && typeof first.tm === 'number' && Number.isFinite(first.tm)) {
+                        setNnTmState({
+                            key: tmQueryKey,
+                            tm: first.tm,
+                            algorithmLabel: first.algorithm_label,
+                        });
+                    }
+                })
+                .catch(() => {
+                    // Silently keep the quick Tm estimate when offline, aborted, or unavailable.
+                });
+        }, 250);
+        return () => {
+            cancelled = true;
+            window.clearTimeout(timer);
+            controller.abort();
+        };
+    }, [cleanedSubseq, sequenceType, tmQueryKey]);
+
+    const resolvedNnTm = nnTmState && nnTmState.key === tmQueryKey ? nnTmState.tm : null;
 
     const copyText = (text: string, label: string) => {
         if (!text) return;
@@ -113,7 +159,7 @@ export function CanvasSelectionHud({
     return (
         <div
             data-canvas-selection-hud="true"
-            className="flex flex-wrap items-center justify-between gap-2 border-t px-3 py-2 text-xs shadow-lg"
+            className="sticky bottom-0 z-20 flex flex-wrap items-center justify-between gap-2 border-t px-3 py-2 text-xs shadow-lg"
             style={{
                 backgroundColor: 'var(--bg-secondary, #1e293b)',
                 borderColor: 'var(--border-primary, #334155)',
@@ -130,9 +176,21 @@ export function CanvasSelectionHud({
                         </span>
                         <span>{selectionLength.toLocaleString()} {unitLabel}</span>
                         <span>GC {metrics.gcPct.toFixed(1)}%</span>
-                        {metrics.quickTm !== null && (
-                            <span>Tm ~{metrics.quickTm.toFixed(1)}°C</span>
-                        )}
+                        {resolvedNnTm !== null ? (
+                            <span
+                                data-selection-tm-source="nn"
+                                title={nnTmState?.algorithmLabel ? `Biopython nearest-neighbor Tm (${nnTmState.algorithmLabel})` : 'Biopython nearest-neighbor Tm'}
+                            >
+                                Tm_NN {resolvedNnTm.toFixed(1)}°C
+                            </span>
+                        ) : metrics.quickTm !== null ? (
+                            <span
+                                data-selection-tm-source="estimate"
+                                title={cleanedSubseq.length > 120 ? 'Quick estimate (oligo Tm_NN applies to 6–120 bases)' : 'Quick Tm estimate'}
+                            >
+                                Tm ~{metrics.quickTm.toFixed(1)}°C
+                            </span>
+                        ) : null}
                         {metrics.aaCount > 0 && (
                             <span>{metrics.aaCount} aa</span>
                         )}

@@ -1,5 +1,46 @@
 import { useEffect, useRef, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
+import { focusTrapTarget } from '../utils/focusManagement';
+
+const FOCUSABLE_SELECTOR = 'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])';
+
+function isElementDisabled(el: HTMLElement): boolean {
+    if ('disabled' in el && Boolean((el as HTMLButtonElement).disabled)) return true;
+    if (el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true') return true;
+    try {
+        if (el.matches(':disabled')) return true;
+    } catch {
+        // Ignore selector errors in constrained DOM environments
+    }
+    return false;
+}
+
+function isElementVisible(el: HTMLElement, boundary: HTMLElement): boolean {
+    if (el.hidden) return false;
+    if (el instanceof HTMLInputElement && el.type === 'hidden') return false;
+    if (el.closest('[hidden], [aria-hidden="true"]')) return false;
+    if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+        let node: HTMLElement | null = el;
+        while (node) {
+            const style = window.getComputedStyle(node);
+            if (style.display === 'none' || style.visibility === 'hidden') {
+                return false;
+            }
+            if (node === boundary) break;
+            node = node.parentElement;
+        }
+    }
+    return true;
+}
+
+function getVisibleFocusableElements(container: HTMLElement): HTMLElement[] {
+    const candidates = Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR));
+    return candidates.filter((el) => (
+        !isElementDisabled(el)
+        && el.tabIndex >= 0
+        && isElementVisible(el, container)
+    ));
+}
 
 export interface PopOutStudioTab {
     id: string;
@@ -19,6 +60,7 @@ export interface PopOutStudioModalProps {
     onSelectTab?: (tabId: string) => void;
     onClose: () => void;
     headerActions?: ReactNode;
+    footer?: ReactNode;
     returnFocusTo?: HTMLElement | null;
     portalTarget?: Element | null;
     children: ReactNode;
@@ -34,6 +76,7 @@ export function PopOutStudioModal({
     onSelectTab,
     onClose,
     headerActions,
+    footer,
     returnFocusTo,
     portalTarget,
     children,
@@ -61,6 +104,24 @@ export function PopOutStudioModal({
                 event.preventDefault();
                 event.stopPropagation();
                 onCloseRef.current();
+                return;
+            }
+            if (event.key === 'Tab') {
+                const container = dialogRef.current;
+                if (!container) return;
+                const focusables = getVisibleFocusableElements(container);
+                if (focusables.length === 0) {
+                    event.preventDefault();
+                    container.focus();
+                    return;
+                }
+                const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+                const activeInside = active && container.contains(active) ? active : null;
+                const target = focusTrapTarget(focusables, activeInside, event.shiftKey);
+                if (target) {
+                    event.preventDefault();
+                    target.focus();
+                }
             }
         };
 
@@ -173,6 +234,19 @@ export function PopOutStudioModal({
                 <div className="@container flex-1 min-h-0 overflow-y-auto overscroll-contain p-4">
                     {children}
                 </div>
+
+                {footer !== undefined && footer !== null && footer !== false && (
+                    <footer
+                        data-popout-studio-footer={studioId}
+                        className="shrink-0 border-t px-4 py-2.5"
+                        style={{
+                            backgroundColor: 'var(--bg-secondary, #1e293b)',
+                            borderColor: 'var(--border-primary, #334155)',
+                        }}
+                    >
+                        {footer}
+                    </footer>
+                )}
             </div>
         </div>
     );

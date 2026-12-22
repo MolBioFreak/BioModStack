@@ -170,6 +170,13 @@ async def test_saved_alignment_full_result_readback_and_window_slicing(alignment
         assert detail["result"]["query_aligned"] == "AACCGATT"
         assert detail["result"]["reference_name"] == "Reference"
         assert detail["result"]["query_name"] == "Query"
+        assert detail["result"]["reference_start"] == 0
+        assert detail["result"]["reference_end"] == 8
+        assert detail["result"]["slice_reference_start"] == 0
+        assert detail["result"]["slice_reference_end"] == 8
+        assert detail["result"]["scope"] == "selection"
+        assert detail["result"]["reference_revision_id"] == revision_ids["reference-sequence"]
+        assert detail["result"]["query_revision_id"] == revision_ids["query-sequence"]
         assert len(detail["result"]["variants"]) == 1
         assert detail["reopen_href"] == f"/designer?section=experiments&molbio_operation_id={op_id}"
 
@@ -233,6 +240,90 @@ async def test_saved_alignment_legacy_summary_only_returns_has_full_result_false
 
         missing = await client.get("/api/molbio/alignment/saved/does-not-exist")
         assert missing.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_saved_alignment_preserves_aligned_span_for_full_and_selection_scopes(alignment_store):
+    from services.sequence_alignment import AlignmentSettings, align_sequences
+
+    factory, revision_ids = alignment_store
+    app = _app(factory)
+
+    full_settings = {"mode": "global", "strand": "forward"}
+    expected_full = align_sequences("AACCGGTT", "AACCGATT", AlignmentSettings(**full_settings))
+
+    slice_start, slice_end = 2, 7  # reference slice "CCGGT" (len 5)
+    selection_settings = {"mode": "local", "strand": "forward"}
+    expected_selection = align_sequences(
+        "AACCGGTT"[slice_start:slice_end],
+        "AACCGATT",
+        AlignmentSettings(**selection_settings),
+    )
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        # Full-sequence saved alignment (reference_start / reference_end omitted -> None)
+        full_save = await client.post(
+            "/api/molbio/alignment/save",
+            json={
+                "title": "Full Scope Alignment",
+                "reference_sequence_id": "reference-sequence",
+                "reference_revision_id": revision_ids["reference-sequence"],
+                "query_sequence_id": "query-sequence",
+                "query_revision_id": revision_ids["query-sequence"],
+                "settings": full_settings,
+                "idempotency_key": "alignment-save-span-full",
+            },
+        )
+        assert full_save.status_code == 201, full_save.text
+        full_detail = (
+            await client.get(f"/api/molbio/alignment/saved/{full_save.json()['operation_id']}")
+        ).json()
+
+        assert full_detail["reference_start"] is None
+        assert full_detail["reference_end"] is None
+        assert full_detail["result"]["reference_start"] == expected_full["reference_start"]
+        assert full_detail["result"]["reference_end"] == expected_full["reference_end"]
+        assert full_detail["result"]["reference_start"] == 0
+        assert full_detail["result"]["reference_end"] == 8
+        assert full_detail["result"]["slice_reference_start"] is None
+        assert full_detail["result"]["slice_reference_end"] is None
+        assert full_detail["result"]["scope"] == "full"
+        assert full_detail["result"]["reference_revision_id"] == revision_ids["reference-sequence"]
+        assert full_detail["result"]["query_revision_id"] == revision_ids["query-sequence"]
+
+        # Selection-sliced saved alignment (non-zero slice bounds must NOT overwrite aligned span)
+        sel_save = await client.post(
+            "/api/molbio/alignment/save",
+            json={
+                "title": "Selection Scope Alignment",
+                "reference_sequence_id": "reference-sequence",
+                "reference_revision_id": revision_ids["reference-sequence"],
+                "query_sequence_id": "query-sequence",
+                "query_revision_id": revision_ids["query-sequence"],
+                "reference_start": slice_start,
+                "reference_end": slice_end,
+                "settings": selection_settings,
+                "idempotency_key": "alignment-save-span-selection",
+            },
+        )
+        assert sel_save.status_code == 201, sel_save.text
+        sel_detail = (
+            await client.get(f"/api/molbio/alignment/saved/{sel_save.json()['operation_id']}")
+        ).json()
+
+        assert sel_detail["reference_start"] == slice_start
+        assert sel_detail["reference_end"] == slice_end
+        assert sel_detail["result"]["reference_start"] == expected_selection["reference_start"]
+        assert sel_detail["result"]["reference_end"] == expected_selection["reference_end"]
+        assert (sel_detail["result"]["reference_start"], sel_detail["result"]["reference_end"]) != (
+            slice_start,
+            slice_end,
+        )
+        assert sel_detail["result"]["slice_reference_start"] == slice_start
+        assert sel_detail["result"]["slice_reference_end"] == slice_end
+        assert sel_detail["result"]["scope"] == "selection"
+        assert sel_detail["result"]["reference_revision_id"] == revision_ids["reference-sequence"]
+        assert sel_detail["result"]["query_revision_id"] == revision_ids["query-sequence"]
 
 
 def test_apply_mutations_rejects_bool_position():

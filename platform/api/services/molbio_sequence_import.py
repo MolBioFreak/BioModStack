@@ -970,27 +970,37 @@ async def _commit_sequence_import_transaction(
         created_by=created_by,
     )
 
+    def _normalize_optional_text(value: Any) -> str:
+        return "" if value is None else str(value)
+
     def _reuse_key(
         *,
         content_sha256: str,
         name: str,
         is_circular: bool,
         features: list[dict[str, Any]] | None,
-    ) -> tuple[str, str, bool, str]:
+        description: Any = None,
+        organism: Any = None,
+        accession: Any = None,
+    ) -> tuple[str, str, bool, str, str, str, str]:
         return (
             content_sha256,
             name,
             bool(is_circular),
             _canonical_json(features or []),
+            _normalize_optional_text(description),
+            _normalize_optional_text(organism),
+            _normalize_optional_text(accession),
         )
 
     persisted_records: list[dict[str, Any]] = []
     output_edges: list[tuple[MolecularRevision, str, dict[str, Any]]] = []
     # Astra Finding 1A: only reuse a revision when it is the current head of an
-    # existing sequence AND sequence + topology + normalized features + name match.
+    # existing sequence AND sequence + topology + normalized features + name +
+    # display metadata (description, organism, accession) all match.
     head_matches = (
         await session.execute(
-            select(MolecularRevision)
+            select(MolecularRevision, NucleotideSequence)
             .join(
                 MolecularDocument,
                 (MolecularDocument.id == MolecularRevision.document_id)
@@ -1009,9 +1019,9 @@ async def _commit_sequence_import_transaction(
             )
             .order_by(MolecularRevision.created_at.asc(), MolecularRevision.id.asc())
         )
-    ).scalars().all()
-    revisions_by_key: dict[tuple[str, str, bool, str], MolecularRevision] = {}
-    for revision in head_matches:
+    ).all()
+    revisions_by_key: dict[tuple[str, str, bool, str, str, str, str], MolecularRevision] = {}
+    for revision, seq_row in head_matches:
         snap = revision.snapshot
         if not isinstance(snap, dict):
             continue
@@ -1020,6 +1030,9 @@ async def _commit_sequence_import_transaction(
             name=str(snap.get("name") or ""),
             is_circular=bool(snap.get("is_circular")),
             features=snap.get("features") if isinstance(snap.get("features"), list) else [],
+            description=snap["description"] if "description" in snap else seq_row.description,
+            organism=snap["organism"] if "organism" in snap else seq_row.organism,
+            accession=snap["accession"] if "accession" in snap else seq_row.accession,
         )
         revisions_by_key.setdefault(rkey, revision)
     for report in preview["records"]:
@@ -1028,6 +1041,9 @@ async def _commit_sequence_import_transaction(
             name=report["name"],
             is_circular=report["topology"] == "circular",
             features=report["features"],
+            description=report.get("description"),
+            organism=report.get("organism"),
+            accession=report.get("accession"),
         )
         existing_revision = revisions_by_key.get(report_key)
         if existing_revision is not None:

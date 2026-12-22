@@ -57,7 +57,18 @@ import {
     stageMolBioAlignmentHandoff,
 } from '../../src/lib/ngsResultRouting';
 import { AlignmentPanel } from '../../src/components/MolBioToolkit/panels/AlignmentPanel';
+import { EditPanel } from '../../src/components/MolBioToolkit/panels/EditPanel';
 import { SearchPanel } from '../../src/components/MolBioToolkit/panels/SearchPanel';
+import {
+    createHistoryState,
+    historyReducer,
+    reconcileSavedHistory,
+} from '../../src/components/MolBioToolkit/hooks/useSequenceHistory';
+import {
+    buildBasePrefixSums,
+    windowGcFromPrefix,
+} from '../../src/components/MolBioToolkit/utils/gcTrackPolicy';
+import { calculateGcPercentPrecise } from '../../src/components/MolBioToolkit/utils/nucleotides';
 import { StaleEditConflictBanner } from '../../src/components/MolBioToolkit/workspace/WorkspaceChrome';
 import { useMolecularQuery } from '../../src/components/MolBioToolkit/workspace/useMolecularQuery';
 import { useWorkspaceTabs } from '../../src/components/MolBioToolkit/workspace/useWorkspaceTabs';
@@ -764,5 +775,452 @@ describe('Lane 1C: Record integrity, stale-edit CAS, NGS handoffs, Alignment sav
             }],
         }, 50);
         expect(rotated.primers?.[0].sites).toEqual([{ start: 40, end: 60, strand: 1 }]);
+    });
+
+    it('advances currentRevisionId in reconcileSavedHistory while typing during save and preserves baseVersion/baseRevisionId across undo', async () => {
+        const initial = makeSequenceData({ name: 'pBase', sequence: 'ACGTACGT', version: 2, currentRevisionId: 'rev-2' });
+        const state0 = createHistoryState(initial, 'Open pBase');
+        const submitted = historyReducer(state0, {
+            type: 'SET',
+            payload: { ...initial, sequence: 'ACGTACGTAA' },
+            label: 'Edit 1',
+        });
+        const whileSaving = historyReducer(submitted, {
+            type: 'SET',
+            payload: { ...submitted.present, sequence: 'ACGTACGTAACC' },
+            label: 'Edit 2 while saving',
+        });
+        const saved = makeSequenceData({
+            name: 'pBase',
+            sequence: 'ACGTACGTAA',
+            version: 3,
+            currentRevisionId: 'rev-3',
+        });
+
+        const reconciled = reconcileSavedHistory(submitted, whileSaving, saved);
+        expect(reconciled.present.sequence).toBe('ACGTACGTAACC');
+        expect(reconciled.present.version).toBe(3);
+        expect(reconciled.present.currentRevisionId).toBe('rev-3');
+        expect(reconciled.past[reconciled.past.length - 1]).toBe(saved);
+
+        // Verify baseVersion / baseRevisionId survive undoing to an earlier snapshot before the next save
+        let latestTabs!: ReturnType<typeof useWorkspaceTabs>;
+        let latestShelf!: ReturnType<typeof useSequenceShelfAndPersistence>;
+
+        function Harness() {
+            const query = useMolecularQuery();
+            const tabs = useWorkspaceTabs({
+                exactMolecularRevision: query.exactMolecularRevision,
+                requestedMolecularSequenceId: query.requestedMolecularSequenceId,
+                requestedMolecularRevisionId: query.requestedMolecularRevisionId,
+                hasExactMolecularPair: query.hasExactMolecularPair,
+                molecularOpenRequestApproved: query.molecularOpenRequestApproved,
+                setMolecularQueryForWorkspace: query.setMolecularQueryForWorkspace,
+            });
+            const shelf = useSequenceShelfAndPersistence(query, tabs);
+            latestTabs = tabs;
+            latestShelf = shelf;
+            return null;
+        }
+
+        await act(async () => {
+            root.render(
+                <QueryClientProvider client={queryClient}>
+                    <MemoryRouter initialEntries={['/designer']}>
+                        <Harness />
+                    </MemoryRouter>
+                </QueryClientProvider>,
+            );
+        });
+
+        apiMocks.fetchNucleotideSequence.mockResolvedValueOnce({
+            data: {
+                id: 'seq-base',
+                name: 'pBase',
+                description: null,
+                sequence: 'ACGTACGT',
+                sequence_type: 'dna',
+                molecule_strandedness: 'double',
+                molecule_orientation: 'not_applicable',
+                molecule_label: 'dsDNA',
+                is_circular: false,
+                length: 8,
+                features: [],
+                primers: [],
+                organism: null,
+                accession: null,
+                source_file: null,
+                gc_content: 50,
+                parent_id: null,
+                operation: null,
+                operation_params: null,
+                version: 2,
+                current_revision_id: 'rev-2',
+                created_at: '2026-12-21T18:00:00',
+                updated_at: '2026-12-21T18:00:00',
+            },
+        });
+        await act(async () => {
+            await latestShelf.loadSequence('seq-base');
+        });
+        expect(latestTabs.activeWorkspace?.baseVersion).toBe(2);
+        expect(latestTabs.activeWorkspace?.baseRevisionId).toBe('rev-2');
+
+        await act(async () => {
+            latestTabs.setSequenceData((cur) => ({ ...cur, sequence: 'ACGTACGTAA' }), 'Append AA');
+        });
+
+        apiMocks.updateNucleotideSequence.mockResolvedValueOnce({
+            data: {
+                id: 'seq-base',
+                name: 'pBase',
+                description: null,
+                sequence: 'ACGTACGTAA',
+                sequence_type: 'dna',
+                molecule_strandedness: 'double',
+                molecule_orientation: 'not_applicable',
+                molecule_label: 'dsDNA',
+                is_circular: false,
+                length: 10,
+                features: [],
+                primers: [],
+                organism: null,
+                accession: null,
+                source_file: null,
+                gc_content: 40,
+                parent_id: null,
+                operation: null,
+                operation_params: null,
+                version: 3,
+                current_revision_id: 'rev-3',
+                created_at: '2026-12-21T18:00:00',
+                updated_at: '2026-12-21T18:01:00',
+            },
+        });
+        await act(async () => {
+            await latestShelf.saveSequence();
+        });
+        expect(latestTabs.activeWorkspace?.baseVersion).toBe(3);
+        expect(latestTabs.activeWorkspace?.baseRevisionId).toBe('rev-3');
+
+        // Undo back to the v2/rev-2 snapshot and save again; CAS headers must still use v3/rev-3!
+        await act(async () => {
+            latestTabs.undo();
+        });
+        expect(latestTabs.sequenceData.version).toBe(2);
+        expect(latestTabs.sequenceData.currentRevisionId).toBe('rev-2');
+
+        apiMocks.updateNucleotideSequence.mockResolvedValueOnce({
+            data: {
+                id: 'seq-base',
+                name: 'pBase',
+                description: null,
+                sequence: 'ACGTACGT',
+                sequence_type: 'dna',
+                molecule_strandedness: 'double',
+                molecule_orientation: 'not_applicable',
+                molecule_label: 'dsDNA',
+                is_circular: false,
+                length: 8,
+                features: [],
+                primers: [],
+                organism: null,
+                accession: null,
+                source_file: null,
+                gc_content: 50,
+                parent_id: null,
+                operation: null,
+                operation_params: null,
+                version: 4,
+                current_revision_id: 'rev-4',
+                created_at: '2026-12-21T18:00:00',
+                updated_at: '2026-12-21T18:02:00',
+            },
+        });
+        await act(async () => {
+            await latestShelf.saveSequence();
+        });
+        expect(apiMocks.updateNucleotideSequence).toHaveBeenLastCalledWith('seq-base', expect.objectContaining({
+            expected_version: 3,
+            expected_revision_id: 'rev-3',
+        }));
+        expect(latestTabs.activeWorkspace?.baseVersion).toBe(4);
+        expect(latestTabs.activeWorkspace?.baseRevisionId).toBe('rev-4');
+    });
+
+    it('enforces targetRevisionId and transferId dedupe in consumeMolBioAlignmentHandoff and renders dirty NGS hint and non-double-counted selection reopen coords in AlignmentPanel', async () => {
+        stageMolBioAlignmentHandoff({
+            queryName: 'NGS_Rev_A',
+            querySequence: 'ATGCGTATGC',
+            sourceJobId: 'ngs-job-rev',
+            transferId: 'tx-rev-1',
+            referenceSequenceId: 'seq-A',
+            referenceRevisionId: 'rev-A',
+        });
+
+        // Wrong revision on same sequence must NOT consume the handoff.
+        expect(consumeMolBioAlignmentHandoff('seq-A', 'rev-B')).toBeNull();
+        expect(peekMolBioAlignmentHandoff()?.targetRevisionId).toBe('rev-A');
+
+        // Matching sequence + revision consumes cleanly.
+        const consumed = consumeMolBioAlignmentHandoff('seq-A', 'rev-A');
+        expect(consumed).not.toBeNull();
+        expect(consumed?.transferId).toBe('tx-rev-1');
+
+        // Re-staging the same transferId is deduped and not consumed a second time.
+        stageMolBioAlignmentHandoff({
+            queryName: 'NGS_Rev_A',
+            querySequence: 'ATGCGTATGC',
+            sourceJobId: 'ngs-job-rev',
+            transferId: 'tx-rev-1',
+            referenceSequenceId: 'seq-A',
+            referenceRevisionId: 'rev-A',
+        });
+        expect(consumeMolBioAlignmentHandoff('seq-A', 'rev-A')).toBeNull();
+
+        // Dirty inline note beside Compare in NGS link
+        await act(async () => {
+            root.render(
+                <AlignmentPanel
+                    sequenceData={makeSequenceData({ currentRevisionId: 'rev-A' })}
+                    selection={null}
+                    onHighlight={vi.fn()}
+                    onAddFeatures={vi.fn()}
+                    selectedSequenceId="seq-A"
+                    isDirty={true}
+                    ngsHandoffHref="/ngs?molbio_sequence_id=seq-A"
+                />,
+            );
+        });
+        expect(host.textContent).toContain('(unsaved edits — save first to compare latest)');
+
+        // Reopen selection-slice alignment with new backend format (slice-local storedResult.reference_start)
+        const slicedRecord: SavedAlignmentDetail = {
+            operation_id: 'op-slice-new',
+            operation_kind: 'alignment',
+            title: 'Sliced Align',
+            created_at: '2026-12-21T18:00:00Z',
+            reference_sequence_id: 'seq-ref',
+            reference_revision_id: 'rev-ref',
+            reference_name: 'RefConstruct',
+            query_sequence_id: 'seq-qry',
+            query_revision_id: 'rev-qry',
+            query_name: 'QueryConstruct',
+            reference_start: 100,
+            reference_end: 120,
+            score: 16,
+            identity_pct: 100,
+            variant_count: 0,
+            has_full_result: true,
+            result: {
+                reference_sequence: 'ACGTACGTACGTACGTACGT',
+                query_sequence: 'ACGTACGT',
+                reference_aligned: 'ACGTACGT',
+                query_aligned: 'ACGTACGT',
+                midline: '||||||||',
+                score: 16,
+                mode: 'placement',
+                strand: 'forward',
+                reference_start: 4,
+                reference_end: 12,
+                slice_reference_start: 100,
+                slice_reference_end: 120,
+                query_start: 0,
+                query_end: 8,
+                alignment_length: 8,
+                matches: 8,
+                mismatches: 0,
+                gap_columns: 0,
+                identity_pct: 100,
+                ungapped_identity: 100,
+                reference_coverage: 40,
+                query_coverage: 100,
+                variants: [],
+            },
+            reopen_href: '/designer?section=experiments&molbio_operation_id=op-slice-new',
+        };
+        await act(async () => {
+            root.render(
+                <AlignmentPanel
+                    sequenceData={makeSequenceData()}
+                    selection={null}
+                    onHighlight={vi.fn()}
+                    onAddFeatures={vi.fn()}
+                    savedAlignmentRecord={slicedRecord}
+                    readOnly
+                />,
+            );
+        });
+        // 100 + 4 = 104 (1-based 105) .. 100 + 12 = 112
+        expect(host.textContent).toContain('Ref 105');
+        expect(host.textContent).toContain('112');
+
+        // Legacy pre-fix record where storedResult.reference_start/end were overwritten with slice bounds [100, 120]
+        const legacySlicedRecord: SavedAlignmentDetail = {
+            ...slicedRecord,
+            operation_id: 'op-slice-legacy',
+            result: {
+                ...(slicedRecord.result as Record<string, unknown>),
+                slice_reference_start: undefined,
+                slice_reference_end: undefined,
+                reference_start: 100,
+                reference_end: 120,
+                reference_aligned: 'ACGTACGTACGTACGTACGT',
+                query_aligned: 'ACGTACGTACGTACGTACGT',
+                midline: '||||||||||||||||||||',
+                query_end: 20,
+                alignment_length: 20,
+            },
+        };
+        await act(async () => {
+            root.render(
+                <AlignmentPanel
+                    sequenceData={makeSequenceData()}
+                    selection={null}
+                    onHighlight={vi.fn()}
+                    onAddFeatures={vi.fn()}
+                    savedAlignmentRecord={legacySlicedRecord}
+                    readOnly
+                />,
+            );
+        });
+        // Must render 101..120, NOT double-counted 201..220
+        expect(host.textContent).toContain('Ref 101');
+        expect(host.textContent).not.toContain('Ref 201');
+    });
+
+    it('reuses stable import idempotencyKey across retries and warns when reused record metadata differs', async () => {
+        let latestShelf!: ReturnType<typeof useSequenceShelfAndPersistence>;
+
+        function Harness() {
+            const query = useMolecularQuery();
+            const tabs = useWorkspaceTabs({
+                exactMolecularRevision: query.exactMolecularRevision,
+                requestedMolecularSequenceId: query.requestedMolecularSequenceId,
+                requestedMolecularRevisionId: query.requestedMolecularRevisionId,
+                hasExactMolecularPair: query.hasExactMolecularPair,
+                molecularOpenRequestApproved: query.molecularOpenRequestApproved,
+                setMolecularQueryForWorkspace: query.setMolecularQueryForWorkspace,
+            });
+            latestShelf = useSequenceShelfAndPersistence(query, tabs);
+            return null;
+        }
+
+        await act(async () => {
+            root.render(
+                <QueryClientProvider client={queryClient}>
+                    <MemoryRouter initialEntries={['/designer']}>
+                        <Harness />
+                    </MemoryRouter>
+                </QueryClientProvider>,
+            );
+        });
+
+        const fileText = '>ImportedName Imported description\nACGTACGTACGT\n';
+        const fastaFile = new File([fileText], 'retry_meta.fasta', { type: 'text/plain' });
+        Object.defineProperty(fastaFile, 'text', { value: async () => fileText });
+
+        apiMocks.commitMolBioSequenceImport.mockRejectedValueOnce(new Error('Temporary network error'));
+        await act(async () => {
+            await latestShelf.handleImport(fastaFile, 'preserve');
+        });
+
+        apiMocks.commitMolBioSequenceImport.mockResolvedValueOnce({
+            data: {
+                records: [{
+                    sequence_id: 'seq-existing',
+                    name: 'ExistingConstruct',
+                    description: 'Original description',
+                    sequence: 'ACGTACGTACGT',
+                    topology: 'circular',
+                    revision_id: 'rev-existing',
+                    revision_number: 1,
+                    features: [],
+                    reused_existing_revision: true,
+                }],
+            },
+        });
+        await act(async () => {
+            await latestShelf.handleImport(fastaFile, 'preserve');
+        });
+
+        expect(apiMocks.commitMolBioSequenceImport).toHaveBeenCalledTimes(2);
+        const firstKey = apiMocks.commitMolBioSequenceImport.mock.calls[0][0].idempotency_key;
+        const secondKey = apiMocks.commitMolBioSequenceImport.mock.calls[1][0].idempotency_key;
+        expect(firstKey).toBeTruthy();
+        expect(secondKey).toBe(firstKey);
+        expect(latestShelf.workspaceNotice?.tone).toBe('warning');
+        expect(latestShelf.workspaceNotice?.message).toContain('without overwriting its metadata');
+        expect(latestShelf.workspaceNotice?.message).toContain('name');
+        expect(latestShelf.workspaceNotice?.message).toContain('description');
+        expect(latestShelf.workspaceNotice?.message).toContain('topology');
+    });
+
+    it('renders inline role=alert errors in EditPanel without calling window.alert and clears them on input change', async () => {
+        const alertSpy = vi.spyOn(window, 'alert').mockImplementation(() => {});
+        const onSequenceChange = vi.fn();
+
+        await act(async () => {
+            root.render(
+                <EditPanel
+                    sequenceData={makeSequenceData({ sequence: 'ACGTACGT' })}
+                    selection={{ start: 0, end: 4 }}
+                    onSequenceChange={onSequenceChange}
+                />,
+            );
+        });
+
+        // Invalid Replace on default Edit tab
+        const replaceArea = host.querySelector<HTMLTextAreaElement>('textarea[placeholder="Enter replacement sequence..."]')!;
+        const setTextareaValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
+        await act(async () => {
+            setTextareaValue.call(replaceArea, 'ACGT123!');
+            replaceArea.dispatchEvent(new Event('input', { bubbles: true }));
+        });
+        const replaceBtn = [...host.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Replace')!;
+        await act(async () => {
+            replaceBtn.click();
+        });
+        expect(alertSpy).not.toHaveBeenCalled();
+        expect(onSequenceChange).not.toHaveBeenCalled();
+        expect(host.querySelector('[role="alert"]')?.textContent).toContain('Invalid characters in sequence');
+
+        // Typing clears the inline error
+        await act(async () => {
+            setTextareaValue.call(replaceArea, 'ACGT');
+            replaceArea.dispatchEvent(new Event('input', { bubbles: true }));
+        });
+        expect(host.querySelector('[role="alert"]')).toBeNull();
+
+        // Switch to Insert tab and trigger invalid Insert
+        const insertTab = [...host.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'insert')!;
+        await act(async () => {
+            insertTab.click();
+        });
+        const insertArea = host.querySelector<HTMLTextAreaElement>('textarea[placeholder="Paste or type sequence..."]')!;
+        await act(async () => {
+            setTextareaValue.call(insertArea, 'ZZZ');
+            insertArea.dispatchEvent(new Event('input', { bubbles: true }));
+        });
+        const insertBtn = [...host.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Insert Sequence')!;
+        await act(async () => {
+            insertBtn.click();
+        });
+        expect(alertSpy).not.toHaveBeenCalled();
+        expect(onSequenceChange).not.toHaveBeenCalled();
+        expect(host.querySelector('[role="alert"]')?.textContent).toContain('Invalid characters in sequence');
+    });
+
+    it('computes IUPAC-weighted GC in gcTrackPolicy matching calculateGcPercentPrecise', () => {
+        const seq = 'ATGCCGSSWWNNRYBVDH';
+        const sums = buildBasePrefixSums(seq);
+
+        expect(windowGcFromPrefix(sums, 0, seq.length)).toBeCloseTo(calculateGcPercentPrecise(seq), 8);
+        // S (G/C) = 100%, W (A/T) = 0%, N/R/Y = 50%, B/V = 66.67%, D/H = 33.33%
+        expect(windowGcFromPrefix(buildBasePrefixSums('SSSS'), 0, 4)).toBeCloseTo(100, 8);
+        expect(windowGcFromPrefix(buildBasePrefixSums('WWWW'), 0, 4)).toBeCloseTo(0, 8);
+        expect(windowGcFromPrefix(buildBasePrefixSums('NNNN'), 0, 4)).toBeCloseTo(50, 8);
+        expect(windowGcFromPrefix(buildBasePrefixSums('BV'), 0, 2)).toBeCloseTo((2 / 3) * 100, 8);
+        expect(windowGcFromPrefix(buildBasePrefixSums('DH'), 0, 2)).toBeCloseTo((1 / 3) * 100, 8);
     });
 });

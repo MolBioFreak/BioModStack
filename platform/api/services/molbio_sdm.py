@@ -5,10 +5,13 @@ import csv
 import io
 import math
 import re
+from dataclasses import dataclass
 from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from services.assembly.feature_mapping import map_stored_features
+from services.assembly.types import AssemblyError
 from services.molbio_ops import IUPAC_BASES, clean_sequence, reverse_complement
 from services.molbio_primers import (
     PrimerTmSettings,
@@ -933,14 +936,30 @@ def _design_primers_for_edit(
     )
 
 
+@dataclass(frozen=True)
+class _ConstructSpan:
+    """One ordered wild-type or synthesized mutant span in the SDM product."""
+
+    sequence: str
+    wt_start: Optional[int] = None
+    wt_end: Optional[int] = None
+
+    def parent_positions(self) -> List[Optional[int]]:
+        if self.wt_start is not None and self.wt_end is not None:
+            return list(range(self.wt_start, self.wt_end))
+        return [None] * len(self.sequence)
+
+
 def _apply_edits_to_sequence(
     wt_seq: str,
     resolved_edits: List[Dict[str, Any]],
-) -> Tuple[str, List[Tuple[int, int, int]]]:
+) -> Tuple[str, List[Optional[int]]]:
     """Apply resolved non-overlapping edits to WT sequence.
 
-    Returns (mutant_sequence, coordinate_deltas) where coordinate_deltas is a list
-    of (wt_start0, wt_end0, delta_len) used for feature remapping.
+    Models the mutated construct as ordered unchanged wild-type spans interleaved
+    with synthesized mutant spans, returning (mutant_sequence, parent_positions)
+    where parent_positions maps each output index to its 0-based WT coordinate
+    (or None for inserted/substituted bases) for assembly.feature_mapping.
     """
     n = len(wt_seq)
     wrapping = [e for e in resolved_edits if e["wraps_origin"]]
@@ -958,6 +977,7 @@ def _apply_edits_to_sequence(
                 f"and {curr['position_1based']}..{curr['end_1based']}."
             )
 
+    spans: List[_ConstructSpan] = []
     if wrapping:
         wrap_edit = wrapping[0]
         # Keep only linear edits strictly inside [wrap_edit.end0, wrap_edit.start0)
@@ -966,81 +986,159 @@ def _apply_edits_to_sequence(
         for le in sorted_linear:
             if le["start0"] < trimmed_start or le["end0"] > trimmed_end:
                 raise SdmDesignError("Edit overlaps origin-wrapping deletion.")
-        parts: List[str] = []
         cursor = trimmed_start
-        deltas: List[Tuple[int, int, int]] = [(0, trimmed_start, -trimmed_start)]
         for le in sorted_linear:
-            parts.append(wt_seq[cursor : le["start0"]])
-            parts.append(le["mut_bases"])
-            deltas.append((le["start0"], le["end0"], len(le["mut_bases"]) - (le["end0"] - le["start0"])))
+            if le["start0"] > cursor:
+                spans.append(_ConstructSpan(wt_seq[cursor : le["start0"]], cursor, le["start0"]))
+            if le["mut_bases"]:
+                spans.append(_ConstructSpan(le["mut_bases"]))
             cursor = le["end0"]
-        parts.append(wt_seq[cursor:trimmed_end])
-        deltas.append((trimmed_end, n, -(n - trimmed_end)))
-        return "".join(parts), deltas
+        if trimmed_end > cursor:
+            spans.append(_ConstructSpan(wt_seq[cursor:trimmed_end], cursor, trimmed_end))
+    else:
+        cursor = 0
+        for le in sorted_linear:
+            if le["start0"] > cursor:
+                spans.append(_ConstructSpan(wt_seq[cursor : le["start0"]], cursor, le["start0"]))
+            if le["mut_bases"]:
+                spans.append(_ConstructSpan(le["mut_bases"]))
+            cursor = le["end0"]
+        if n > cursor:
+            spans.append(_ConstructSpan(wt_seq[cursor:n], cursor, n))
 
-    parts = []
-    cursor = 0
-    deltas = []
-    for le in sorted_linear:
-        parts.append(wt_seq[cursor : le["start0"]])
-        parts.append(le["mut_bases"])
-        deltas.append((le["start0"], le["end0"], len(le["mut_bases"]) - (le["end0"] - le["start0"])))
-        cursor = le["end0"]
-    parts.append(wt_seq[cursor:])
-    return "".join(parts), deltas
+    mutant_seq = "".join(span.sequence for span in spans)
+    positions: List[Optional[int]] = [pos for span in spans for pos in span.parent_positions()]
+    return mutant_seq, positions
 
 
-def _remap_coord(pos0: int, deltas: Sequence[Tuple[int, int, int]], new_len: int) -> int:
-    shifted = pos0
-    for d_start, d_end, d_len in deltas:
-        if pos0 >= d_end:
-            shifted += d_len
-        elif pos0 > d_start:
-            # Inside edited span: clamp to start of edit
-            shifted = d_start + (shifted - pos0)
-            break
-    return max(0, min(new_len, shifted))
+def _normalize_sdm_feature(
+    feature: Dict[str, Any],
+    *,
+    is_circular: bool,
+) -> Optional[Dict[str, Any]]:
+    """Normalize one stored feature dict before delegating to assembly.feature_mapping."""
+    raw_segments = feature.get("segments")
+    if isinstance(raw_segments, list) and raw_segments:
+        norm_segs: List[Dict[str, Any]] = []
+        for seg in raw_segments:
+            if not isinstance(seg, dict):
+                continue
+            s_start = seg.get("start")
+            s_end = seg.get("end")
+            if not isinstance(s_start, int) or not isinstance(s_end, int):
+                continue
+            wraps = bool(seg.get("wraps_origin", False)) or (is_circular and s_start > s_end)
+            entry: Dict[str, Any] = {"start": s_start, "end": s_end}
+            if wraps:
+                entry["wraps_origin"] = True
+            if seg.get("strand") in (-1, 1):
+                entry["strand"] = int(seg["strand"])
+            norm_segs.append(entry)
+        if not norm_segs:
+            return None
+        return {**feature, "segments": norm_segs}
+    f_start = feature.get("start")
+    f_end = feature.get("end")
+    if isinstance(f_start, int) and isinstance(f_end, int):
+        wraps = bool(feature.get("wraps_origin", False)) or (is_circular and f_start > f_end)
+        seg: Dict[str, Any] = {"start": f_start, "end": f_end}
+        if wraps:
+            seg["wraps_origin"] = True
+        return {**feature, "segments": [seg]}
+    return None
+
+
+def _map_mixed_strand_feature(
+    feature: Dict[str, Any],
+    wt_seq: str,
+    topology: Literal["circular", "linear"],
+    positions: Sequence[Optional[int]],
+) -> Optional[Dict[str, Any]]:
+    """Map a mixed-strand compound feature segment-by-segment via feature_mapping."""
+    mapped_segments: List[Dict[str, Any]] = []
+    statuses: List[str] = []
+    dropped_any = False
+    for seg in feature["segments"]:
+        seg_strand = int(seg.get("strand", feature.get("strand", 1)))
+        seg_feature = {
+            **feature,
+            "strand": seg_strand,
+            "segments": [{k: v for k, v in seg.items() if k != "strand"}],
+        }
+        mapped_part = map_stored_features([seg_feature], wt_seq, topology, positions, strand=1)
+        if not mapped_part:
+            dropped_any = True
+            continue
+        part = mapped_part[0]
+        part_status = (part.get("provenance") or {}).get("mapping_status", "intact")
+        statuses.append(str(part_status))
+        for out_seg in part["segments"]:
+            mapped_segments.append({"start": out_seg["start"], "end": out_seg["end"], "strand": seg_strand})
+    if not mapped_segments:
+        return None
+    record: Dict[str, Any] = {
+        "id": feature.get("id", ""),
+        "name": feature.get("name") or "",
+        "type": feature.get("type") or "misc_feature",
+        "start": min(s["start"] for s in mapped_segments),
+        "end": max(s["end"] for s in mapped_segments),
+        "strand": -1 if feature.get("strand", 1) == -1 else 1,
+        "segments": mapped_segments,
+        "qualifiers": dict(feature.get("qualifiers") or {}),
+    }
+    for key in ("color", "description", "notes", "provenance"):
+        if feature.get(key) is not None:
+            record[key] = feature[key]
+    overall_status = (
+        "disrupted"
+        if "disrupted" in statuses
+        else "truncated"
+        if dropped_any or "truncated" in statuses
+        else "intact"
+    )
+    if overall_status != "intact":
+        provenance = dict(record.get("provenance") or {})
+        provenance["mapping_status"] = overall_status
+        record["provenance"] = provenance
+        if record["type"] == "CDS":
+            record["qualifiers"].pop("translation", None)
+    return record
 
 
 def _remap_features(
     features: Sequence[Dict[str, Any]],
-    deltas: Sequence[Tuple[int, int, int]],
-    resolved_edits: Sequence[Dict[str, Any]],
-    new_len: int,
+    wt_seq: str,
+    is_circular: bool,
+    positions: Sequence[Optional[int]],
 ) -> List[Dict[str, Any]]:
+    """Remap template features onto the mutant construct via assembly.feature_mapping."""
+    if not features:
+        return []
+    topology: Literal["circular", "linear"] = "circular" if is_circular else "linear"
     remapped: List[Dict[str, Any]] = []
-    for feat in features:
-        if not isinstance(feat, dict):
+    for idx, raw_feat in enumerate(features):
+        if not isinstance(raw_feat, dict):
             continue
-        copy = dict(feat)
-        f_start = copy.get("start")
-        f_end = copy.get("end")
-        if isinstance(f_start, int) and isinstance(f_end, int):
-            new_start = _remap_coord(f_start, deltas, new_len)
-            new_end = _remap_coord(f_end, deltas, new_len)
-            if new_end <= new_start:
-                continue
-            copy["start"] = new_start
-            copy["end"] = new_end
-            if isinstance(copy.get("segments"), list):
-                new_segs = []
-                for seg in copy["segments"]:
-                    if isinstance(seg, dict) and isinstance(seg.get("start"), int) and isinstance(seg.get("end"), int):
-                        ns = _remap_coord(seg["start"], deltas, new_len)
-                        ne = _remap_coord(seg["end"], deltas, new_len)
-                        if ne > ns:
-                            new_segs.append({"start": ns, "end": ne})
-                copy["segments"] = new_segs or [{"start": new_start, "end": new_end}]
-            # Drop stale /translation qualifier if any edit overlapped this CDS
-            overlapped = any(
-                not (e["end0"] <= f_start or e["start0"] >= f_end)
-                for e in resolved_edits
-            )
-            if overlapped and isinstance(copy.get("qualifiers"), dict):
-                quals = dict(copy["qualifiers"])
-                quals.pop("translation", None)
-                copy["qualifiers"] = quals
-        remapped.append(copy)
+        normalized = _normalize_sdm_feature(raw_feat, is_circular=is_circular)
+        if normalized is None:
+            continue
+        if normalized.get("id") is None:
+            normalized = {**normalized, "id": str(idx)}
+        seg_strands = {
+            seg["strand"]
+            for seg in normalized["segments"]
+            if seg.get("strand") in (-1, 1)
+        }
+        try:
+            if len(seg_strands) > 1:
+                mapped_mixed = _map_mixed_strand_feature(normalized, wt_seq, topology, positions)
+                if mapped_mixed is not None:
+                    remapped.append(mapped_mixed)
+            else:
+                remapped.extend(map_stored_features([normalized], wt_seq, topology, positions, strand=1))
+        except (AssemblyError, ValueError, KeyError, TypeError):
+            # Never turn an unreadable annotation into a refusal gate.
+            continue
     return remapped
 
 
@@ -1194,8 +1292,8 @@ def design_sdm(
                         "consider combining them into a single primer pair."
                     )
 
-    mutant_seq, deltas = _apply_edits_to_sequence(wt_seq, resolved_edits)
-    remapped_features = _remap_features(features, deltas, resolved_edits, len(mutant_seq))
+    mutant_seq, positions = _apply_edits_to_sequence(wt_seq, resolved_edits)
+    remapped_features = _remap_features(features, wt_seq, is_circular, positions)
 
     primers: List[SdmPrimerPair] = [
         _design_primers_for_edit(
