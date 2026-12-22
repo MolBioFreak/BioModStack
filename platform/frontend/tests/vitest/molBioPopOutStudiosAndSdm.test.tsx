@@ -424,6 +424,10 @@ describe('Lane 1D: Pop-Out Studios, SDM UI, Canvas Linter, Virtual Gel & Panel F
             source: { kind: 'molecular_revision', sequence_id: 'seq-1', revision_id: 'rev-1', expected_content_sha256: 'abc', topology: 'circular' },
             selected_enzyme_ids: ['EcoRI'],
             excluded_cleavage_group_ids: ['grp-1'],
+            cleavages: [
+                { contributor_group_id: 'grp-1', contributing_enzyme_ids: ['EcoRI'], top_boundary: 600 },
+                { contributor_group_id: 'grp-2', contributing_enzyme_ids: ['EcoRI'], top_boundary: 1200 },
+            ],
             fragments: [
                 {
                     fragment_index: 0,
