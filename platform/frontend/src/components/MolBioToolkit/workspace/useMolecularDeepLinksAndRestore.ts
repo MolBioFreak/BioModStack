@@ -74,6 +74,8 @@ export function useMolecularDeepLinksAndRestore(
         discardActiveWorkspace, requestWorkspaceTransition,
     } = tabs;
     const { invalidateGetSequence, loadSequence, loadDemo } = shelf;
+    const loadSequenceRef = useRef(loadSequence);
+    loadSequenceRef.current = loadSequence;
 
     useEffect(() => {
         setAlignmentBusy(false);
@@ -155,7 +157,7 @@ export function useMolecularDeepLinksAndRestore(
         void (async () => {
             try {
                 if (!deepLinkRevisionId) {
-                    const loaded = await loadSequence(deepLinkSequenceId);
+                    const loaded = await loadSequenceRef.current(deepLinkSequenceId);
                     if (!loaded && !controller.signal.aborted && openedDeepLinkRef.current === identity) {
                         openedDeepLinkRef.current = null;
                     }
@@ -195,7 +197,6 @@ export function useMolecularDeepLinksAndRestore(
     }, [
         deepLinkRevisionId,
         deepLinkSequenceId,
-        loadSequence,
         openExactMolecularWorkspace,
         setExactMolecularError,
         setExactMolecularLoading,
