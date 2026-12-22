@@ -35,11 +35,6 @@ export function applyImportedTopology(
     return parsedCircular;
 }
 
-/** Linearization no longer blocks: crossing entries are kept as split two-segment entries. */
-export function findLinearizationBlockers(_sequenceData: TopologySequenceLike): string[] {
-    return [];
-}
-
 export function setSequenceTopology<T extends TopologySequenceLike>(
     sequenceData: T,
     circular: boolean,

@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { createPortal } from 'react-dom';
 import { useInfiniteQuery } from '@tanstack/react-query';
 import { fetchSavedGibsonWorkups } from '../../../../lib/api';
 import {
@@ -53,8 +54,8 @@ export function SavedGibsonWorkupLibrary({ onLoad }: {
                 </div>
             </div>
             {error && <p className="mt-2 text-xs text-red-300">Could not load saved workups: {error}</p>}
-            {open && (
-                <div role="dialog" aria-modal="true" aria-label="Saved Gibson workups" className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4">
+            {open && typeof document !== 'undefined' && createPortal(
+                <div role="dialog" aria-modal="true" aria-label="Saved Gibson workups" className="fixed inset-0 z-[95] flex items-center justify-center bg-slate-950/80 p-4">
                     <div className="max-h-[80vh] w-full max-w-2xl overflow-auto rounded-xl border border-violet-400/50 bg-slate-900 p-4 shadow-2xl">
                         <div className="flex items-start justify-between gap-3">
                             <div><h4 className="font-semibold text-violet-100">Saved Gibson workups</h4><p className="mt-1 text-xs text-slate-400">Only persisted Gibson assemblies appear here.</p></div>
@@ -73,7 +74,8 @@ export function SavedGibsonWorkupLibrary({ onLoad }: {
                             {workups.data && !workups.hasNextPage && !loading && !error && <p className="text-xs text-slate-400">All saved workups loaded.</p>}
                         </div>
                     </div>
-                </div>
+                </div>,
+                document.body,
             )}
         </section>
     );

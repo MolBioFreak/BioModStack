@@ -1,8 +1,8 @@
 import { DUPLEX_EDIT_REASON } from '../../../lib/retainedDigestFragment';
-import { FragmentChooser } from '../FragmentChooser';
 import { MapSettingsPanel } from '../MapSettingsPanel';
 import type { MapSettings } from '../mapSettings';
-import { AlignmentPanel, AssemblyPanel, DigestPanel, EditPanel, FeaturePanel, HistoryPanel, PCRPanel, PrimerPanel, RnaStructurePanel, SearchPanel } from '../panels';
+import { EditPanel, FeaturePanel, HistoryPanel, SearchPanel } from '../panels';
+import type { ActivePanel } from '../types';
 import { VisibilityPanel } from '../VisibilityPanel';
 import { normalizeFeatureList } from '../utils/sequenceRecord';
 import type { useMolecularQuery } from './useMolecularQuery';
@@ -12,6 +12,16 @@ import type { useWorkspaceEditingAndAnnotations } from './useWorkspaceEditingAnd
 import type { useWorkspaceLayoutAndWorkups } from './useWorkspaceLayoutAndWorkups';
 import type { useWorkspaceTabs } from './useWorkspaceTabs';
 import { PanelTabs } from './WorkspaceChrome';
+
+export const POPOUT_STUDIO_PANELS = new Set<ActivePanel>([
+    'assembly',
+    'digest',
+    'primers',
+    'pcr',
+    'sdm',
+    'rna',
+    'align',
+]);
 
 interface WorkspaceToolPanelsProps {
     query: ReturnType<typeof useMolecularQuery>;
@@ -36,7 +46,11 @@ export function WorkspaceToolPanels({
     onMapSettingsChange,
     onMapSettingsReset,
 }: WorkspaceToolPanelsProps) {
+    void restriction;
     const { activePanel, sequenceData, isExactMolecularAuthority } = tabs;
+    const dockedPanel: ActivePanel = activePanel && !POPOUT_STUDIO_PANELS.has(activePanel)
+        ? activePanel
+        : 'view';
 
     return (
         <>
@@ -67,7 +81,7 @@ export function WorkspaceToolPanels({
                 />
 
                 <div className="flex-1 overflow-y-auto">
-                    {(activePanel === 'view' || activePanel === null) && (
+                    {dockedPanel === 'view' && (
                         <VisibilityPanel
                             visibility={tabs.visibility}
                             onChange={editing.handleVisibilityChange}
@@ -77,7 +91,7 @@ export function WorkspaceToolPanels({
                             onVisibleFramesChange={tabs.setVisibleFrames}
                         />
                     )}
-                    {activePanel === 'settings' && (
+                    {dockedPanel === 'settings' && (
                         <MapSettingsPanel
                             settings={mapSettings}
                             onChange={onMapSettingsChange}
@@ -86,23 +100,14 @@ export function WorkspaceToolPanels({
                             onToggleComplementStrand={() => editing.handleVisibilityChange('reverseComplement')}
                         />
                     )}
-                    {activePanel === 'search' && (
+                    {dockedPanel === 'search' && (
                         <SearchPanel
                             sequenceData={sequenceData}
                             onHighlight={tabs.setHighlightedRegions}
                             onOrfsFound={tabs.setDerivedTranslations}
                         />
                     )}
-                    {!isExactMolecularAuthority && activePanel === 'align' && (
-                        <AlignmentPanel
-                            sequenceData={sequenceData}
-                            selection={tabs.selection}
-                            onHighlight={tabs.setHighlightedRegions}
-                            onAddFeatures={editing.handleAddFeatures}
-                            comparisonTargets={tabs.alignmentTargets}
-                        />
-                    )}
-                    {activePanel === 'history' && (
+                    {dockedPanel === 'history' && (
                         <HistoryPanel
                             sequenceData={sequenceData}
                             selectedSequenceId={tabs.selectedSequenceId}
@@ -126,22 +131,7 @@ export function WorkspaceToolPanels({
                             }}
                         />
                     )}
-                    {activePanel === 'assembly' && (
-                        <>
-                            <AssemblyPanel
-                                transferredFragments={editing.digestAssemblyFragments}
-                                sequenceData={sequenceData}
-                                selection={tabs.selection}
-                                selectedSequenceId={tabs.selectedSequenceId}
-                                onLoadProduct={shelf.handleLoadAssemblyProduct}
-                                onLoadSavedWorkup={shelf.guardedLoadSequence}
-                            />
-                            <div className="px-3 pb-3">
-                                <FragmentChooser onPick={(item) => { void editing.onAddChooserFragment(item); }} />
-                            </div>
-                        </>
-                    )}
-                    {!isExactMolecularAuthority && activePanel === 'edit' && (
+                    {!isExactMolecularAuthority && dockedPanel === 'edit' && (
                         sequenceData.digestFragment ? <p role="alert">{DUPLEX_EDIT_REASON}</p> : (
                             <EditPanel
                                 sequenceData={sequenceData}
@@ -157,69 +147,7 @@ export function WorkspaceToolPanels({
                             />
                         )
                     )}
-                    {activePanel === 'digest' && (
-                        <DigestPanel
-                            onUseInAssembly={(fragments) => { editing.setDigestAssemblyFragments(fragments); tabs.setActivePanel('assembly'); }}
-                            sequenceData={sequenceData}
-                            sequenceId={tabs.selectedSequenceId}
-                            selection={tabs.selection}
-                            onHighlight={tabs.setHighlightedRegions}
-                            selectedEnzymes={restriction.selectedEnzymes}
-                            onEnzymesChange={restriction.setSelectedEnzymes}
-                            groupSameSiteLabels={restriction.groupSameSiteLabels}
-                            onGroupSameSiteLabelsChange={restriction.setGroupSameSiteLabels}
-                            onMapVisibilityRequest={editing.ensureCutSitesVisible}
-                            catalog={restriction.restrictionCatalog}
-                            productEvidence={restriction.restrictionProductEvidence}
-                            catalogRecords={restriction.restrictionCatalogRecords}
-                            onReadEnzymeDetails={restriction.readRestrictionDetails}
-                            analysis={restriction.restrictionAnalysis}
-                            authorityLoading={restriction.restrictionAuthorityLoading}
-                            authorityError={restriction.restrictionAuthorityError}
-                            digestSimulation={restriction.restrictionDigest}
-                            digestLoading={restriction.restrictionDigestLoading}
-                            digestError={restriction.restrictionDigestError}
-                            onDigestSelectionChange={restriction.handleRestrictionDigestSelection}
-                            onSimulateDigest={restriction.runRestrictionDigest}
-                            onAnalyzeAll={restriction.requestFullRestrictionAnalysis}
-                        />
-                    )}
-                    {activePanel === 'pcr' && (
-                        <PCRPanel
-                            sequenceData={sequenceData}
-                            sequenceId={isExactMolecularAuthority ? null : tabs.selectedSequenceId}
-                            onHighlight={tabs.setHighlightedRegions}
-                            tmOptions={layout.primerTmOptions}
-                            tmSettings={layout.primerTmSettings}
-                            onTmSettingsChange={layout.setPrimerTmSettings}
-                        />
-                    )}
-                    {!isExactMolecularAuthority && activePanel === 'primers' && (
-                        <PrimerPanel
-                            sequenceData={sequenceData}
-                            selection={tabs.selection}
-                            onHighlight={tabs.setHighlightedRegions}
-                            onAddPrimer={editing.handleAddPrimer}
-                            onAddPrimers={editing.handleAddPrimers}
-                            onRemovePrimer={editing.handleRemovePrimer}
-                            tmOptions={layout.primerTmOptions}
-                            tmSettings={layout.primerTmSettings}
-                            onTmSettingsChange={layout.setPrimerTmSettings}
-                        />
-                    )}
-                    {!isExactMolecularAuthority && activePanel === 'rna' && (
-                        <RnaStructurePanel
-                            sequenceData={sequenceData}
-                            structureResult={tabs.rnaStructureResult}
-                            displayMode={tabs.rnaDisplayMode}
-                            onDisplayModeChange={tabs.setRnaDisplayMode}
-                            onStructureResultChange={tabs.setRnaStructureResult}
-                            selectedTrackId={tabs.selectedRnaTrackId}
-                            onSelectedTrackChange={tabs.setSelectedRnaTrackId}
-                            onAnalysisTracksChange={editing.handleAnalysisTracksChange}
-                        />
-                    )}
-                    {!isExactMolecularAuthority && activePanel === 'features' && (
+                    {!isExactMolecularAuthority && dockedPanel === 'features' && (
                         <FeaturePanel
                             sequenceData={sequenceData}
                             selection={tabs.selection}

@@ -210,7 +210,7 @@ export function GibsonDesignWorkspace({
         } catch (saveError: unknown) {
             if (requestScopeRef.current === scope) setError(errorMessage(saveError));
         } finally {
-            setLoading(null);
+            if (requestScopeRef.current === scope) setLoading(null);
         }
     };
 
@@ -218,13 +218,14 @@ export function GibsonDesignWorkspace({
         if (!result) return;
         const saved = result.saved_sequence;
         const product = result.selected_product;
+        const preservedFeatures = (saved?.features ?? (product as { features?: SequenceData['features'] }).features ?? []) as SequenceData['features'];
         onLoadProduct({
             name: saved?.name || saveName.trim() || `${sequenceName} Gibson preview`,
             description: saved?.description || saveDescription || 'pydna-designed Gibson assembly preview',
             sequence: product.sequence,
             circular: product.circular,
             sequenceType: 'dna',
-            features: [],
+            features: preservedFeatures,
             primers: result.primers.map((primer) => ({
                 id: primer.id,
                 name: `${primer.fragment_name} ${primer.direction}`,

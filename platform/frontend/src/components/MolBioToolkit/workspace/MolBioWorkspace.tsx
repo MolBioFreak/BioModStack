@@ -1,11 +1,19 @@
-import { lazy, Suspense, useState } from 'react';
+import { lazy, Suspense, useCallback, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useResolvedBmsFeatures } from '../../../runtime/installFeatures';
 import { ProjectAttachmentDialog } from '../../project-manager/ProjectAttachmentDialog';
+import { FragmentChooser } from '../FragmentChooser';
 import { useMapSettings } from '../mapSettings';
+import { AlignmentPanel, AssemblyPanel, DigestPanel, PCRPanel, PrimerPanel, RnaStructurePanel } from '../panels';
+import { MutagenesisPanel } from '../panels/MutagenesisPanel';
 import { RnaStructureViewer } from '../RnaStructureViewer';
 import { SequenceHeader } from '../SequenceHeader';
 import { SequenceViewer } from '../SequenceViewer';
+import { CanvasBioLinterBar } from '../studio/CanvasBioLinterBar';
+import { CanvasSelectionHud } from '../studio/CanvasSelectionHud';
+import { PopOutStudioModal, type PopOutStudioTab } from '../studio/PopOutStudioModal';
+import { StudioSessionProvider, useStudioSession } from '../studio/StudioSessionContext';
+import type { ActivePanel, SavedAlignmentDetail, StaleSequenceConflict } from '../types';
 import { MobileWorkspaceView } from './MobileWorkspaceView';
 import { SequenceLibrary } from './SequenceLibrary';
 import { useMolecularDeepLinksAndRestore } from './useMolecularDeepLinksAndRestore';
@@ -17,14 +25,30 @@ import { useWorkspaceLayoutAndWorkups } from './useWorkspaceLayoutAndWorkups';
 import { useWorkspaceTabs } from './useWorkspaceTabs';
 import { ExactRevisionBanner, SequencingResultsBanner, WorkspaceTabs } from './WorkspaceChrome';
 import { isEmptyWorkspace } from './workspaceHelpers';
-import { NgsWorkupContinuation, SelectionStatusBar, WorkspaceOverlays } from './WorkspaceOverlays';
+import { NgsWorkupContinuation, WorkspaceOverlays } from './WorkspaceOverlays';
 import { WorkspaceToolPanels } from './WorkspaceToolPanels';
 
 const GoldenGateRetainedWorkspace = lazy(() => import('../panels/golden-gate/GoldenGateWorkflowWorkspace'));
 const GCContentTrack = lazy(() => import('../GCContentTrack').then(module => ({ default: module.GCContentTrack })));
 
-export function MolBioToolkitV2() {
+interface OptionalShelfExtensions {
+    staleConflict?: StaleSequenceConflict | null;
+    dismissStaleConflict?: () => void;
+    resolveStaleConflictSaveCopy?: () => Promise<boolean>;
+    resolveStaleConflictReloadLatest?: () => Promise<void>;
+    resolveStaleConflictOverwrite?: () => Promise<boolean>;
+    workspaceNotice?: { tone: 'info' | 'warning' | 'error'; message: string } | null;
+    dismissWorkspaceNotice?: () => void;
+}
+
+interface OptionalSavedAlignmentExtensions {
+    savedAlignmentRecord?: SavedAlignmentDetail | null;
+    clearSavedAlignmentRecord?: () => void;
+}
+
+function MolBioWorkspaceInner() {
     const [toolkitRootEl, setToolkitRootEl] = useState<HTMLDivElement | null>(null);
+    const studioSession = useStudioSession();
     const { settings: mapSettings, update: updateMapSettings, reset: resetMapSettings } = useMapSettings();
     const query = useMolecularQuery();
     const tabs = useWorkspaceTabs({
@@ -46,6 +70,7 @@ export function MolBioToolkitV2() {
         setWorkspaceRestoreNotice: tabs.setWorkspaceRestoreNotice,
     });
     const deepLinks = useMolecularDeepLinksAndRestore(query, tabs, shelf, layout.handleMobileSequenceActivated);
+    const studioDigestOpen = !layout.isMobileMolBio && tabs.activePanel === 'digest';
     const restriction = useRestrictionAuthority({
         activeWorkspaceId: tabs.activeWorkspaceId,
         activePanel: tabs.activePanel,
@@ -57,12 +82,29 @@ export function MolBioToolkitV2() {
         isMobileMolBio: layout.isMobileMolBio,
         mobileSurface: layout.mobileSurface,
         isToolPanelCollapsed: layout.isToolPanelCollapsed,
+        studioDigestOpen,
     });
     const editing = useWorkspaceEditingAndAnnotations({
         query,
         tabs,
         saveSequence: shelf.saveSequence,
         primerTmSettings: layout.primerTmSettings,
+    });
+
+    const shelfExt = shelf as typeof shelf & OptionalShelfExtensions;
+    const queryExt = query as typeof query & OptionalSavedAlignmentExtensions;
+    const deepLinksExt = deepLinks as typeof deepLinks & OptionalSavedAlignmentExtensions;
+    const savedAlignmentRecord = deepLinksExt.savedAlignmentRecord ?? queryExt.savedAlignmentRecord ?? null;
+    const clearSavedAlignmentRecord = deepLinksExt.clearSavedAlignmentRecord ?? queryExt.clearSavedAlignmentRecord;
+
+    const currentSequenceRevisionId = tabs.selectedExactMolecularRevision?.revision_id
+        ?? ('currentRevisionId' in tabs.sequenceData
+            ? (tabs.sequenceData as { currentRevisionId?: string | null }).currentRevisionId ?? null
+            : null);
+
+    const ngsHandoffHref = query.contextHref('/ngs', {
+        molbio_sequence_id: tabs.selectedSequenceId,
+        molbio_revision_id: currentSequenceRevisionId,
     });
 
     const ngsWorkupContinuation = sequencingEnabled ? (
@@ -75,6 +117,27 @@ export function MolBioToolkitV2() {
             onRefetch={() => { void layout.ngsWorkupQuery.refetch(); }}
         />
     ) : null;
+
+    const tabDraft = studioSession.getDraft(tabs.activeWorkspaceId);
+    const closeStudio = useCallback(() => {
+        tabs.setActivePanel('view');
+    }, [tabs]);
+
+    const openPrimerStudio = useCallback(() => {
+        const preferred = tabDraft.primerSubTab;
+        if (tabs.isExactMolecularAuthority) {
+            tabs.setActivePanel('pcr');
+            return;
+        }
+        tabs.setActivePanel(preferred ?? 'primers');
+    }, [tabDraft.primerSubTab, tabs]);
+
+    const handleSelectPrimerStudioTab = useCallback((tabId: string) => {
+        if (tabId === 'primers' || tabId === 'pcr' || tabId === 'sdm') {
+            studioSession.updateDraft(tabs.activeWorkspaceId, { primerSubTab: tabId });
+            tabs.setActivePanel(tabId);
+        }
+    }, [studioSession, tabs]);
 
     if (layout.isMobileMolBio) {
         return (
@@ -91,6 +154,45 @@ export function MolBioToolkitV2() {
             />
         );
     }
+
+    const activePanel = tabs.activePanel;
+    const isCloningStudioOpen = activePanel === 'assembly';
+    const isDigestStudioOpen = activePanel === 'digest';
+    const isPrimerStudioOpen = activePanel === 'primers' || activePanel === 'pcr' || activePanel === 'sdm';
+    const isRnaStudioOpen = activePanel === 'rna' && !tabs.isExactMolecularAuthority;
+    const isAlignStudioOpen = activePanel === 'align';
+
+    const primerStudioTabs: PopOutStudioTab[] = [
+        {
+            id: 'primers',
+            label: 'Primers',
+            disabled: tabs.isExactMolecularAuthority,
+            badge: (tabs.sequenceData.primers ?? []).length || undefined,
+            title: tabs.isExactMolecularAuthority ? 'Exact immutable molecular revisions are read-only.' : undefined,
+        },
+        {
+            id: 'pcr',
+            label: 'PCR',
+        },
+        {
+            id: 'sdm',
+            label: 'Mutagenesis (SDM)',
+            disabled: tabs.isExactMolecularAuthority || tabs.sequenceData.sequenceType !== 'dna',
+            badge: tabDraft.sdmDraft?.edits.length || undefined,
+            title: tabs.isExactMolecularAuthority
+                ? 'Exact immutable molecular revisions are read-only.'
+                : tabs.sequenceData.sequenceType !== 'dna'
+                    ? 'Site-directed mutagenesis requires a DNA construct.'
+                    : undefined,
+        },
+    ];
+
+    const openPanelOrStudio = (panel: ActivePanel) => {
+        if (panel === 'primers' || panel === 'pcr' || panel === 'sdm') {
+            studioSession.updateDraft(tabs.activeWorkspaceId, { primerSubTab: panel });
+        }
+        tabs.setActivePanel(panel);
+    };
 
     return (
         <>
@@ -252,6 +354,143 @@ export function MolBioToolkitV2() {
                         />
                     )}
 
+                    {/* Desktop Pop-Out Studio Launcher Bar */}
+                    {!layout.isViewerFullscreen && tabs.sequenceData.sequence && (
+                        <div
+                            data-molbio-studio-bar="true"
+                            className="flex flex-wrap items-center gap-1.5 border-b border-slate-700/80 bg-slate-900/90 px-3 py-1.5 text-xs"
+                        >
+                            <span className="mr-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                                Studios
+                            </span>
+                            <button
+                                type="button"
+                                data-studio-launcher="cloning"
+                                aria-pressed={isCloningStudioOpen}
+                                onClick={() => tabs.setActivePanel('assembly')}
+                                className={`rounded-md border px-2.5 py-1 font-medium transition-colors ${
+                                    isCloningStudioOpen
+                                        ? 'border-indigo-400 bg-indigo-600 text-white'
+                                        : 'border-slate-700 bg-slate-800/80 text-slate-200 hover:border-indigo-500/60 hover:bg-slate-800'
+                                }`}
+                            >
+                                Cloning
+                            </button>
+                            {tabs.sequenceData.sequenceType === 'dna' && (
+                                <button
+                                    type="button"
+                                    data-studio-launcher="digest"
+                                    aria-pressed={isDigestStudioOpen}
+                                    onClick={() => tabs.setActivePanel('digest')}
+                                    className={`rounded-md border px-2.5 py-1 font-medium transition-colors ${
+                                        isDigestStudioOpen
+                                            ? 'border-cyan-400 bg-cyan-600 text-white'
+                                            : 'border-slate-700 bg-slate-800/80 text-slate-200 hover:border-cyan-500/60 hover:bg-slate-800'
+                                    }`}
+                                >
+                                    Digest &amp; Gel
+                                </button>
+                            )}
+                            <button
+                                type="button"
+                                data-studio-launcher="primers"
+                                aria-pressed={isPrimerStudioOpen}
+                                onClick={openPrimerStudio}
+                                className={`rounded-md border px-2.5 py-1 font-medium transition-colors ${
+                                    isPrimerStudioOpen
+                                        ? 'border-emerald-400 bg-emerald-600 text-white'
+                                        : 'border-slate-700 bg-slate-800/80 text-slate-200 hover:border-emerald-500/60 hover:bg-slate-800'
+                                }`}
+                            >
+                                Primers / PCR / SDM
+                            </button>
+                            {tabs.sequenceData.sequenceType === 'rna' && !tabs.isExactMolecularAuthority && (
+                                <button
+                                    type="button"
+                                    data-studio-launcher="rna"
+                                    aria-pressed={isRnaStudioOpen}
+                                    onClick={() => tabs.setActivePanel('rna')}
+                                    className={`rounded-md border px-2.5 py-1 font-medium transition-colors ${
+                                        isRnaStudioOpen
+                                            ? 'border-violet-400 bg-violet-600 text-white'
+                                            : 'border-slate-700 bg-slate-800/80 text-slate-200 hover:border-violet-500/60 hover:bg-slate-800'
+                                    }`}
+                                >
+                                    RNA
+                                </button>
+                            )}
+                            <button
+                                type="button"
+                                data-studio-launcher="align"
+                                aria-pressed={isAlignStudioOpen}
+                                onClick={() => tabs.setActivePanel('align')}
+                                className={`rounded-md border px-2.5 py-1 font-medium transition-colors ${
+                                    isAlignStudioOpen
+                                        ? 'border-sky-400 bg-sky-600 text-white'
+                                        : 'border-slate-700 bg-slate-800/80 text-slate-200 hover:border-sky-500/60 hover:bg-slate-800'
+                                }`}
+                            >
+                                Align
+                            </button>
+                        </div>
+                    )}
+
+                    {/* Advisory Type IIS bio-linter bar */}
+                    {!layout.isViewerFullscreen && tabs.sequenceData.sequence && (
+                        <CanvasBioLinterBar
+                            sequence={tabs.sequenceData.sequence}
+                            sequenceType={tabs.sequenceData.sequenceType}
+                            circular={tabs.sequenceData.circular}
+                            onOpenCloningStudio={() => tabs.setActivePanel('assembly')}
+                        />
+                    )}
+
+                    {shelfExt.workspaceNotice && !layout.isViewerFullscreen && (
+                        <div
+                            role={shelfExt.workspaceNotice.tone === 'error' ? 'alert' : 'status'}
+                            className={`mx-3 mt-2 flex items-center justify-between gap-3 rounded border px-3 py-2 text-xs ${
+                                shelfExt.workspaceNotice.tone === 'error'
+                                    ? 'border-red-700 bg-red-950/40 text-red-200'
+                                    : shelfExt.workspaceNotice.tone === 'warning'
+                                        ? 'border-amber-700 bg-amber-950/40 text-amber-200'
+                                        : 'border-cyan-700 bg-cyan-950/40 text-cyan-200'
+                            }`}
+                        >
+                            <span>{shelfExt.workspaceNotice.message}</span>
+                            {shelfExt.dismissWorkspaceNotice && (
+                                <button type="button" onClick={shelfExt.dismissWorkspaceNotice} className="underline">Dismiss</button>
+                            )}
+                        </div>
+                    )}
+
+                    {shelfExt.staleConflict && !layout.isViewerFullscreen && (
+                        <div role="alert" className="mx-3 mt-2 space-y-2 rounded border border-amber-600 bg-amber-950/50 px-3 py-2 text-xs text-amber-100">
+                            <div className="font-semibold">{shelfExt.staleConflict.message}</div>
+                            <div className="flex flex-wrap gap-2">
+                                {shelfExt.resolveStaleConflictReloadLatest && (
+                                    <button type="button" onClick={() => void shelfExt.resolveStaleConflictReloadLatest!()} className="rounded border border-cyan-500 px-2.5 py-1 text-cyan-200 hover:bg-cyan-900/40">
+                                        Reload latest
+                                    </button>
+                                )}
+                                {shelfExt.resolveStaleConflictSaveCopy && (
+                                    <button type="button" onClick={() => void shelfExt.resolveStaleConflictSaveCopy!()} className="rounded border border-emerald-500 px-2.5 py-1 text-emerald-200 hover:bg-emerald-900/40">
+                                        Save as copy
+                                    </button>
+                                )}
+                                {shelfExt.resolveStaleConflictOverwrite && (
+                                    <button type="button" onClick={() => void shelfExt.resolveStaleConflictOverwrite!()} className="rounded border border-amber-500 px-2.5 py-1 text-amber-200 hover:bg-amber-900/40">
+                                        Overwrite anyway
+                                    </button>
+                                )}
+                                {shelfExt.dismissStaleConflict && (
+                                    <button type="button" onClick={shelfExt.dismissStaleConflict} className="rounded border border-slate-600 px-2.5 py-1 text-slate-300 hover:bg-slate-800">
+                                        Dismiss
+                                    </button>
+                                )}
+                            </div>
+                        </div>
+                    )}
+
                     {tabs.workspaceRestoreNotice && !layout.isViewerFullscreen && (
                         <div role="status" className="mx-3 mt-2 flex items-center justify-between gap-3 rounded border border-amber-700 bg-amber-950/40 px-3 py-2 text-xs text-amber-200">
                             <span>{tabs.workspaceRestoreNotice}</span>
@@ -277,10 +516,7 @@ export function MolBioToolkitV2() {
                             ngsWorkupStatus={layout.ngsWorkupStatus}
                             hasNextPage={Boolean(layout.ngsWorkupQuery.hasNextPage)}
                             locationSearch={query.location.search}
-                            ngsHandoffHref={query.contextHref('/ngs', {
-                                molbio_sequence_id: tabs.selectedSequenceId,
-                                molbio_revision_id: tabs.selectedExactMolecularRevision?.revision_id ?? null,
-                            })}
+                            ngsHandoffHref={ngsHandoffHref}
                             continuation={ngsWorkupContinuation}
                         />
                     )}
@@ -376,21 +612,21 @@ export function MolBioToolkitV2() {
                                         <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1} d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
                                     </svg>
                                     <p className="text-lg">Select a sequence from the library</p>
-                                    <p className="text-sm mt-1">or expand "Demo Plasmids" to try one</p>
+                                    <p className="text-sm mt-1">or expand &quot;Demo Plasmids&quot; to try one</p>
                                 </div>
                             </div>
                         )}
                     </div>
 
                     {!layout.isViewerFullscreen && tabs.selection && (
-                        <SelectionStatusBar
+                        <CanvasSelectionHud
+                            sequenceData={tabs.sequenceData}
                             selection={tabs.selection}
                             selectionLength={editing.selectionLength}
                             hasRangeSelection={editing.hasRangeSelection}
                             selectionCoordinateLabel={editing.selectionCoordinateLabel}
-                            sequenceType={tabs.sequenceData.sequenceType}
-                            isExactMolecularAuthority={tabs.isExactMolecularAuthority}
-                            onOpenPanel={tabs.setActivePanel}
+                            readOnly={tabs.isExactMolecularAuthority}
+                            onOpenPanel={openPanelOrStudio}
                             onClearSelection={() => tabs.setSelection(null)}
                         />
                     )}
@@ -411,7 +647,186 @@ export function MolBioToolkitV2() {
                 )}
             </div>
 
+            {/* 1. Cloning Pop-Out Studio */}
+            <PopOutStudioModal
+                open={isCloningStudioOpen}
+                studioId="cloning"
+                title="Cloning Studio"
+                subtitle={tabs.sequenceData.name || 'Assembly, Gibson & Golden Gate'}
+                onClose={closeStudio}
+                portalTarget={toolkitRootEl}
+            >
+                <div className="space-y-4">
+                    <AssemblyPanel
+                        transferredFragments={editing.digestAssemblyFragments}
+                        sequenceData={tabs.sequenceData}
+                        selection={tabs.selection}
+                        selectedSequenceId={tabs.selectedSequenceId}
+                        onLoadProduct={shelf.handleLoadAssemblyProduct}
+                        onLoadSavedWorkup={shelf.guardedLoadSequence}
+                    />
+                    <div className="rounded-xl border border-slate-700 bg-slate-900/50 p-3">
+                        <FragmentChooser onPick={(item) => { void editing.onAddChooserFragment(item); }} />
+                    </div>
+                </div>
+            </PopOutStudioModal>
+
+            {/* 2. Digest & Virtual Gel Pop-Out Studio */}
+            <PopOutStudioModal
+                open={isDigestStudioOpen}
+                studioId="digest"
+                title="Digest & Virtual Gel Studio"
+                subtitle={tabs.sequenceData.name || 'Restriction Analysis'}
+                onClose={closeStudio}
+                portalTarget={toolkitRootEl}
+            >
+                <DigestPanel
+                    onUseInAssembly={(fragments) => { editing.setDigestAssemblyFragments(fragments); tabs.setActivePanel('assembly'); }}
+                    sequenceData={tabs.sequenceData}
+                    sequenceId={tabs.selectedSequenceId}
+                    selection={tabs.selection}
+                    onHighlight={tabs.setHighlightedRegions}
+                    selectedEnzymes={restriction.selectedEnzymes}
+                    onEnzymesChange={restriction.setSelectedEnzymes}
+                    groupSameSiteLabels={restriction.groupSameSiteLabels}
+                    onGroupSameSiteLabelsChange={restriction.setGroupSameSiteLabels}
+                    onMapVisibilityRequest={editing.ensureCutSitesVisible}
+                    catalog={restriction.restrictionCatalog}
+                    productEvidence={restriction.restrictionProductEvidence}
+                    catalogRecords={restriction.restrictionCatalogRecords}
+                    onReadEnzymeDetails={restriction.readRestrictionDetails}
+                    analysis={restriction.restrictionAnalysis}
+                    authorityLoading={restriction.restrictionAuthorityLoading}
+                    authorityError={restriction.restrictionAuthorityError}
+                    digestSimulation={restriction.restrictionDigest}
+                    digestLoading={restriction.restrictionDigestLoading}
+                    digestError={restriction.restrictionDigestError}
+                    onDigestSelectionChange={restriction.handleRestrictionDigestSelection}
+                    onSimulateDigest={restriction.runRestrictionDigest}
+                    onAnalyzeAll={restriction.requestFullRestrictionAnalysis}
+                />
+            </PopOutStudioModal>
+
+            {/* 3. Primer / PCR / Mutagenesis Pop-Out Studio */}
+            <PopOutStudioModal
+                open={isPrimerStudioOpen}
+                studioId="primers"
+                title="Primer / PCR / Mutagenesis Studio"
+                subtitle={tabs.sequenceData.name || 'Oligos, PCR & Site-Directed Mutagenesis'}
+                tabs={primerStudioTabs}
+                activeTabId={activePanel ?? 'primers'}
+                onSelectTab={handleSelectPrimerStudioTab}
+                onClose={closeStudio}
+                portalTarget={toolkitRootEl}
+            >
+                {activePanel === 'primers' && !tabs.isExactMolecularAuthority && (
+                    <PrimerPanel
+                        sequenceData={tabs.sequenceData}
+                        selection={tabs.selection}
+                        onHighlight={tabs.setHighlightedRegions}
+                        onAddPrimer={editing.handleAddPrimer}
+                        onAddPrimers={editing.handleAddPrimers}
+                        onRemovePrimer={editing.handleRemovePrimer}
+                        tmOptions={layout.primerTmOptions}
+                        tmSettings={layout.primerTmSettings}
+                        onTmSettingsChange={layout.setPrimerTmSettings}
+                    />
+                )}
+                {activePanel === 'pcr' && (
+                    <PCRPanel
+                        sequenceData={tabs.sequenceData}
+                        sequenceId={tabs.isExactMolecularAuthority ? null : tabs.selectedSequenceId}
+                        onHighlight={tabs.setHighlightedRegions}
+                        tmOptions={layout.primerTmOptions}
+                        tmSettings={layout.primerTmSettings}
+                        onTmSettingsChange={layout.setPrimerTmSettings}
+                    />
+                )}
+                {activePanel === 'sdm' && !tabs.isExactMolecularAuthority && (
+                    <MutagenesisPanel
+                        sequenceData={tabs.sequenceData}
+                        sequenceId={tabs.selectedSequenceId}
+                        parentRevisionId={currentSequenceRevisionId}
+                        selection={tabs.selection}
+                        readOnly={tabs.isExactMolecularAuthority}
+                        tmSettings={layout.primerTmSettings}
+                        onHighlight={tabs.setHighlightedRegions}
+                        onLoadProduct={shelf.handleLoadAssemblyProduct}
+                        initialDraft={tabDraft.sdmDraft ?? null}
+                        onDraftChange={(sdmDraft) => studioSession.updateDraft(tabs.activeWorkspaceId, { sdmDraft })}
+                    />
+                )}
+            </PopOutStudioModal>
+
+            {/* 4. RNA Structure Pop-Out Studio */}
+            <PopOutStudioModal
+                open={isRnaStudioOpen}
+                studioId="rna"
+                title="RNA Structure Studio"
+                subtitle={tabs.sequenceData.name || 'ViennaRNA Folding & Evidence'}
+                onClose={closeStudio}
+                portalTarget={toolkitRootEl}
+            >
+                <div className="grid gap-4 @4xl:grid-cols-[minmax(320px,420px)_minmax(0,1fr)]">
+                    <RnaStructurePanel
+                        sequenceData={tabs.sequenceData}
+                        structureResult={tabs.rnaStructureResult}
+                        displayMode={tabs.rnaDisplayMode}
+                        onDisplayModeChange={tabs.setRnaDisplayMode}
+                        onStructureResultChange={tabs.setRnaStructureResult}
+                        selectedTrackId={tabs.selectedRnaTrackId}
+                        onSelectedTrackChange={tabs.setSelectedRnaTrackId}
+                        onAnalysisTracksChange={editing.handleAnalysisTracksChange}
+                    />
+                    {tabs.rnaStructureResult && (
+                        <div className="min-h-[420px] overflow-hidden rounded-xl border border-slate-700 bg-slate-950/60">
+                            <RnaStructureViewer
+                                result={tabs.rnaStructureResult}
+                                displayMode={tabs.rnaDisplayMode}
+                                evidenceTrack={tabs.selectedRnaEvidenceTrack}
+                            />
+                        </div>
+                    )}
+                </div>
+            </PopOutStudioModal>
+
+            {/* 5. Alignment Pop-Out Studio */}
+            <PopOutStudioModal
+                open={isAlignStudioOpen}
+                studioId="align"
+                title="Alignment Studio"
+                subtitle={tabs.sequenceData.name || 'Pairwise & Clone Verification Alignment'}
+                onClose={closeStudio}
+                portalTarget={toolkitRootEl}
+            >
+                <AlignmentPanel
+                    sequenceData={tabs.sequenceData}
+                    selection={tabs.selection}
+                    onHighlight={tabs.setHighlightedRegions}
+                    onAddFeatures={editing.handleAddFeatures}
+                    comparisonTargets={tabs.alignmentTargets}
+                    selectedSequenceId={tabs.selectedSequenceId}
+                    selectedExactRevisionId={tabs.selectedExactMolecularRevision?.revision_id ?? null}
+                    isDirty={tabs.isDirty}
+                    readOnly={tabs.isExactMolecularAuthority}
+                    sequencingEnabled={sequencingEnabled}
+                    ngsHandoffHref={ngsHandoffHref}
+                    savedAlignmentRecord={savedAlignmentRecord}
+                    onClearSavedAlignmentRecord={clearSavedAlignmentRecord}
+                    initialDraft={tabDraft.alignDraft ?? null}
+                    onDraftChange={(alignDraft) => studioSession.updateDraft(tabs.activeWorkspaceId, { alignDraft })}
+                />
+            </PopOutStudioModal>
+
             <WorkspaceOverlays query={query} tabs={tabs} shelf={shelf} editing={editing} toolkitRootEl={toolkitRootEl} />
         </>
+    );
+}
+
+export function MolBioToolkitV2() {
+    return (
+        <StudioSessionProvider>
+            <MolBioWorkspaceInner />
+        </StudioSessionProvider>
     );
 }

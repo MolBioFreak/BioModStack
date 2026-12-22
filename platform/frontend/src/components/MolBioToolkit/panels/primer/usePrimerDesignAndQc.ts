@@ -83,9 +83,11 @@ export function usePrimerDesignAndQc({
             return;
         }
         if (selectedRegion && !selectedRegion.placement.wrapsOrigin) {
+            const nextMin = Math.max(selectedRegion.length + 40, 120);
             setDesignTargetStart(selectedRegion.start + 1);
             setDesignTargetEnd(selectedRegion.end);
-            setDesignProductMinLength((current) => Math.max(current, selectedRegion.length + 40));
+            setDesignProductMinLength(nextMin);
+            setDesignProductMaxLength((current) => Math.max(current, nextMin + 200));
         } else {
             setDesignTargetStart((current) => Math.max(1, Math.min(current, sequenceLength)));
             setDesignTargetEnd((current) => Math.max(1, Math.min(current, sequenceLength)));

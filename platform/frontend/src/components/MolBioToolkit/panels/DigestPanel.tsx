@@ -3,6 +3,7 @@ import type { AssemblyFragmentInput } from '../../../lib/api';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { saveRestrictionDigest, restrictionRecognitionSite, digestCleavages, type RestrictionCleavageEvent } from '../../../lib/restrictionAnalysis';
 import { restrictionSpecialCase } from '../../../lib/restrictionSpecialCases';
+import { VirtualGelCanvas } from '../studio/VirtualGelCanvas';
 import type { HighlightedRegion, SelectionInfo, SequenceData } from '../types';
 import type {
     RestrictionAnalysisBatch,
@@ -164,12 +165,14 @@ export function DigestPanel({ mobile = false, compactLandscape = false, sequence
     };
     const visibleDetails = detailState?.key === detailKey ? detailState : null;
     const [saveState, setSaveState] = useState<{ simulation: RestrictionDigestSimulation; pending?: boolean; saved?: RestrictionDigestSaveAcknowledgement; error?: string } | null>(null);
-    const pendingExcluded = useRef<string[] | null>(null);
     const [excluded, setExcluded] = useState<string[]>([]);
-    const [simulatedExcluded, setSimulatedExcluded] = useState<{ simulation: RestrictionDigestSimulation | null; ids: string[] }>({ simulation: null, ids: [] });
     const [savedOpen, setSavedOpen] = useState(false);
-    const appliedExcluded = simulatedExcluded.simulation === digestSimulation ? simulatedExcluded.ids : [];
-    const runDigest = (ids: string[]) => { pendingExcluded.current = ids; setSimulatedExcluded({ simulation: null, ids }); if (ids.length) onSimulateDigest(digestEnzymes, ids); else onSimulateDigest(digestEnzymes); };
+    const [analyzeAllError, setAnalyzeAllError] = useState<string | null>(null);
+    const appliedExcluded = digestSimulation?.excluded_cleavage_group_ids ?? [];
+    const runDigest = (ids: string[]) => {
+        if (ids.length) onSimulateDigest(digestEnzymes, ids);
+        else onSimulateDigest(digestEnzymes);
+    };
     const saveRequest = useRef<{ simulation: RestrictionDigestSimulation; key: string } | null>(null);
     const saveDigest = async () => {
         if (!digestSimulation) return;
@@ -191,11 +194,6 @@ export function DigestPanel({ mobile = false, compactLandscape = false, sequence
     const cleavageSites = !digestSimulation ? []
         : digestSimulation.excluded_cleavage_group_ids?.length && allSites.current?.key === siteListKey ? allSites.current.sites
         : digestCleavages(digestSimulation);
-        useEffect(() => {
-        if (digestSimulation && pendingExcluded.current && simulatedExcluded.simulation === null) {
-            setSimulatedExcluded({ simulation: digestSimulation, ids: pendingExcluded.current });
-        }
-    }, [digestSimulation, simulatedExcluded.simulation]);
     const [searchQuery, setSearchQuery] = useState('');
     const [displayPage, setDisplayPage] = useState(0);
     const [cutFilter, setCutFilter] = useState<CutFilter>('all');
@@ -286,8 +284,15 @@ export function DigestPanel({ mobile = false, compactLandscape = false, sequence
         }
         return batch ? buildEnzymeRows(recordsRef.current, indexRestrictionAnalysis(batch), selection, sequenceData) : undefined;
     };
+    const triggerAnalyzeAll = () => {
+        if (!onAnalyzeAll) return;
+        setAnalyzeAllError(null);
+        void Promise.resolve(onAnalyzeAll()).catch((err) => {
+            setAnalyzeAllError(err instanceof Error ? err.message : 'Full catalog restriction analysis failed.');
+        });
+    };
     const requestCountAnalysis = () => {
-        if (!hasFullAnalysis) void Promise.resolve(onAnalyzeAll?.()).catch(() => undefined);
+        if (!hasFullAnalysis) triggerAnalyzeAll();
     };
     const toggleQuick = async (group: QuickMapGroup) => {
         if (pendingGroups.current.delete(group)) {
@@ -372,12 +377,12 @@ export function DigestPanel({ mobile = false, compactLandscape = false, sequence
     return <div data-digest-layout={mobile ? 'mobile' : 'desktop'} data-digest-compact-landscape={mobile && compactLandscape ? 'true' : undefined} className={mobile ? 'digest-panel flex h-full min-h-0 flex-col overflow-hidden bg-slate-900 text-sm' : 'digest-panel space-y-4 p-3 text-sm'}>
         <div data-digest-scroll-region={mobile ? 'controls' : undefined} className={mobile ? 'min-h-0 flex-1 overflow-y-auto overscroll-contain' : 'contents'}>
         {!compactLandscape && <div className={mobile ? 'px-3 pt-3' : ''}><h4 className="font-semibold text-slate-200">Restriction Analysis</h4><p className="text-xs text-slate-500">Backend catalog and exact cleavage authority</p></div>}
-        {(authorityError || digestError) && <div role="alert" className="mx-3 rounded border border-red-800 bg-red-900/40 p-2 text-red-200">{authorityError || digestError}</div>}
+        {(authorityError || digestError || analyzeAllError) && <div role="alert" className="mx-3 rounded border border-red-800 bg-red-900/40 p-2 text-red-200">{authorityError || digestError || analyzeAllError}</div>}
         {pendingMappingCount > 0 && <p role="status" className="px-3 text-xs text-cyan-200">Mapping selected enzyme groups…</p>}
         {mappingError && <p role="alert" className="px-3 text-xs text-red-200">{mappingError}</p>}
         {authorityLoading && <div className="px-3 text-xs text-slate-400">Analyzing requested enzymes; available results remain usable…</div>}
         <div className="flex flex-wrap items-center gap-2 px-3 text-xs">
-            <button type="button" onClick={onAnalyzeAll} disabled={!onAnalyzeAll || !catalog || catalogRecords.length !== catalog.counts.total || authorityLoading} className="rounded border border-slate-600 px-2 py-1 disabled:opacity-40">Analyze full catalog</button>
+            <button type="button" onClick={triggerAnalyzeAll} disabled={!onAnalyzeAll || !catalog || catalogRecords.length !== catalog.counts.total || authorityLoading} className="rounded border border-slate-600 px-2 py-1 disabled:opacity-40">Analyze full catalog</button>
             <span className="text-slate-400">Select enzymes for immediate analysis or run the full catalog explicitly.</span>
             <span className="text-slate-500">Supplier information: {productEvidence ? 'loaded separately' : 'unavailable'}</span>
             {analysis?.complete === false && <span className="text-amber-300">Partial scan: {analysis.analysis.enzyme_summaries.length}/{analysis.requested_enzyme_count} requested enzymes analyzed.</span>}
@@ -406,7 +411,7 @@ export function DigestPanel({ mobile = false, compactLandscape = false, sequence
             <span role="status" className="text-xs text-slate-400">{filtered.length === 0 ? '0 enzymes' : `${currentPage * 50 + 1}–${Math.min((currentPage + 1) * 50, filtered.length)} of ${filtered.length} enzymes`} · Page {currentPage + 1}/{pageCount}</span>
             <button type="button" disabled={currentPage + 1 === pageCount} onClick={() => setDisplayPage(currentPage + 1)} className={`${mobile ? 'min-h-12 min-w-12' : ''} rounded border px-2 disabled:opacity-40`}>Next enzymes</button>
         </nav>
-        <div data-digest-scroll-region={mobile ? 'enzymes' : undefined} className={mobile ? 'space-y-2 p-3' : 'max-h-80 space-y-2 overflow-y-auto'}>
+        <div data-digest-scroll-region={mobile ? 'enzymes' : undefined} className={mobile ? 'space-y-2 p-3' : 'max-h-[42vh] space-y-2 overflow-y-auto'}>
             {displayed.map(({ record, summary }) => { const special = restrictionSpecialCase(record.enzyme_id); const digestable = record.analysis_capability === 'digest_simulation'; return <div key={record.enzyme_id} data-enzyme-name={record.enzyme_id} className="rounded border border-slate-700 bg-slate-800 p-2"><div className="flex justify-between gap-2"><div><strong>{record.canonical_name}</strong><div className="font-mono text-xs text-slate-400">{restrictionRecognitionSite(record)}</div>{special && <p className="max-w-lg text-xs text-amber-200">{special}</p>}{summary ? <div className="text-xs">{summary.recognition_site_count_definite} definite + {summary.recognition_site_count_possible} possible {special ? 'sequence motifs (not cuts)' : `· ${summary.double_strand_break_count} DSB · ${summary.nick_count} nick`}</div> : <div className="text-xs text-amber-300">{record.analysis_capability === 'recognition_only' ? 'geometry unavailable' : 'not yet analyzed'}</div>}{!digestable && summary && <span className="text-xs text-amber-300">{record.analysis_capability === 'nicking_analysis' ? 'map-only nickase' : 'geometry unavailable'}</span>}</div><div className="flex gap-1"><button onClick={() => toggleMap(record.enzyme_id)} data-digest-mobile-touch-target={mobile ? 'true' : undefined} className={`${mobile ? 'min-h-12 min-w-20' : ''} rounded border px-2 disabled:opacity-40`}>{selectedEnzymes.includes(record.enzyme_id) ? 'Unmap' : 'Map'}</button><button disabled={!digestable} onClick={() => toggleDigest(record.enzyme_id)} data-digest-mobile-touch-target={mobile ? 'true' : undefined} className={`${mobile ? 'min-h-12 min-w-20' : ''} rounded border px-2 disabled:opacity-40`}>{mobile ? (digestEnzymes.includes(record.enzyme_id) ? 'Remove' : 'Add') : 'Digest'}</button></div></div></div>; })}
         </div>
         {onReadEnzymeDetails && <div className="px-3">
@@ -427,7 +432,7 @@ export function DigestPanel({ mobile = false, compactLandscape = false, sequence
             <button onClick={() => runDigest(excluded)} disabled={digestLoading || digestEnzymes.length === 0 || Boolean(substrateError)} data-digest-mobile-run={mobile ? 'true' : undefined} data-digest-mobile-touch-target={mobile ? 'true' : undefined} className={`w-full rounded bg-cyan-600 py-2 disabled:bg-slate-600 ${mobile ? 'min-h-12 min-w-12' : ''}`}>{digestLoading ? 'Digesting…' : `Run Digest (${digestEnzymes.length} enzyme${digestEnzymes.length === 1 ? '' : 's'})`}</button>
             {digestSimulation?.source?.kind === 'molecular_revision' && <div>
                 <button type="button" onClick={saveDigest} disabled={currentSave?.pending || !!currentSave?.saved} className="rounded border px-3 py-2 disabled:opacity-40">{currentSave?.pending ? 'Saving…' : 'Save digest & fragments'}</button>
-                {onUseInAssembly && <div className="mt-2 space-y-1 text-xs"><p>Select physical fragments for Assembly (order can be edited there):</p>{digestSimulation.fragments.map(f => <label key={f.fragment_index} className="flex items-center gap-2"><input type="checkbox" aria-label={`Use digest fragment ${f.fragment_index}`} checked={assemblyIndices.includes(f.fragment_index)} onChange={e => setAssemblySelection({simulation:digestSimulation,indices:e.target.checked ? [...assemblyIndices,f.fragment_index] : assemblyIndices.filter(i => i !== f.fragment_index)})}/>{f.fragment_index}: {f.top_strand_sequence.length} bp</label>)}<button className="mt-1 rounded border px-2 py-1 disabled:opacity-40" disabled={!assemblyIndices.length} onClick={() => onUseInAssembly(digestFragmentsForAssembly(digestSimulation,assemblyIndices,sequenceId,sequenceData.name,currentSave?.saved))}>Use selected fragments in assembly</button></div>}
+                {onUseInAssembly && <div className="mt-2 space-y-1 text-xs"><p>Select physical fragments for Assembly (order can be edited there):</p>{digestSimulation.fragments.map(f => <label key={f.fragment_index} className="flex items-center gap-2"><input type="checkbox" aria-label={`Use digest fragment ${f.fragment_index + 1}`} checked={assemblyIndices.includes(f.fragment_index)} onChange={e => setAssemblySelection({simulation:digestSimulation,indices:e.target.checked ? [...assemblyIndices,f.fragment_index] : assemblyIndices.filter(i => i !== f.fragment_index)})}/>#{f.fragment_index + 1}: {f.top_strand_sequence.length} bp</label>)}<button className="mt-1 rounded border px-2 py-1 disabled:opacity-40" disabled={!assemblyIndices.length} onClick={() => onUseInAssembly(digestFragmentsForAssembly(digestSimulation,assemblyIndices,sequenceId,sequenceData.name,currentSave?.saved))}>Use selected fragments in assembly</button></div>}
                 {currentSave?.saved && <button type="button" className="ml-2 underline" aria-expanded={savedOpen} onClick={() => setSavedOpen(open => !open)}>Open saved digest</button>}
                 {currentSave?.saved && savedOpen && <div data-saved-digest-fragments="true" className="mt-2 space-y-1 rounded border border-slate-700 p-2 text-xs">{currentSave.saved.outputs.map(output => <div key={output.output_edge_id} data-saved-digest-fragment={output.fragment_index} className="flex items-center justify-between gap-2"><span>#{output.fragment_index + 1} · {output.name} · {output.content_length} bp · {output.topology}</span>{onUseInAssembly && <button type="button" className="rounded border px-2" onClick={() => onUseInAssembly(digestFragmentsForAssembly(digestSimulation, [output.fragment_index], sequenceId, sequenceData.name, currentSave.saved))}>Use in assembly</button>}</div>)}</div>}
                 {currentSave?.error && <p role="alert">{currentSave.error}</p>}
@@ -438,7 +443,37 @@ export function DigestPanel({ mobile = false, compactLandscape = false, sequence
                 <button type="button" disabled={digestLoading || JSON.stringify([...excluded].sort()) === JSON.stringify([...appliedExcluded].sort())} onClick={() => runDigest(excluded)} className="rounded border px-2 py-1 disabled:opacity-40">Re-digest with selected sites</button>
             </div>}
             {digestSimulation?.not_cuttable?.map(site => <p key={`${site.enzyme_id}:${site.site_start}`} className="mt-1 text-xs text-amber-200">{site.enzyme_id} site at {site.site_start + 1}: not cuttable on this fragment</p>)}
-            {digestSimulation && <div data-digest-mobile-result={mobile ? 'true' : undefined} className="mt-2 space-y-1 rounded border border-cyan-700 p-2"><div>{digestSimulation.fragments.length} predicted sequence fragments</div>{[...(digestSimulation.warnings ?? []), ...(digestSimulation.limitations ?? [])].map(note => <p key={note} className="text-amber-200">{note}</p>)}{digestSimulation.fragments.map((fragment) => <div key={fragment.fragment_index} data-fragment-index={fragment.fragment_index} className="rounded bg-slate-800 p-2 text-xs"><strong>#{fragment.fragment_index + 1} · {fragment.reference_span_bp} bp</strong><div>Left: {endLabel(fragment.left_end)}</div><div>Right: {endLabel(fragment.right_end)}</div></div>)}</div>}
+            {digestSimulation && (
+                <div className={!mobile ? 'mt-3 grid gap-3 @3xl:grid-cols-[minmax(0,1fr)_minmax(340px,420px)]' : 'mt-2'}>
+                    <div data-digest-mobile-result={mobile ? 'true' : undefined} className="space-y-1 rounded border border-cyan-700 p-2">
+                        <div>{digestSimulation.fragments.length} predicted sequence fragments</div>
+                        {[...(digestSimulation.warnings ?? []), ...(digestSimulation.limitations ?? [])].map(note => <p key={note} className="text-amber-200">{note}</p>)}
+                        {digestSimulation.fragments.map((fragment) => (
+                            <div key={fragment.fragment_index} data-fragment-index={fragment.fragment_index} className="rounded bg-slate-800 p-2 text-xs">
+                                <strong>#{fragment.fragment_index + 1} · {fragment.reference_span_bp} bp</strong>
+                                <div>Left: {endLabel(fragment.left_end)}</div>
+                                <div>Right: {endLabel(fragment.right_end)}</div>
+                            </div>
+                        ))}
+                    </div>
+                    {!mobile && digestSimulation.fragments.length > 0 && (
+                        <VirtualGelCanvas
+                            fragments={digestSimulation.fragments.map((f) => ({
+                                fragmentIndex: f.fragment_index,
+                                lengthBp: f.reference_span_bp,
+                            }))}
+                            sampleLabel={digestEnzymes.join('+') || sequenceData.name}
+                            selectedFragmentIndices={assemblyIndices}
+                            onToggleFragment={(idx) => setAssemblySelection({
+                                simulation: digestSimulation,
+                                indices: assemblyIndices.includes(idx)
+                                    ? assemblyIndices.filter((i) => i !== idx)
+                                    : [...assemblyIndices, idx],
+                            })}
+                        />
+                    )}
+                </div>
+            )}
         </div>
     </div>;
 }

@@ -108,7 +108,7 @@ export function useAssemblyController({
     const planOwner = useInputOwnership([selectedSequenceId, sequenceData.sequence, sequenceData.circular, mode, gibsonWorkflow, plannerMinFragmentLength, plannerMaxFragmentLength, plannerOverlapLength, plannerVendorName, plannerPricePerBp, plannerLeadTimeDays]);
     const dnaWeaverPlan = planState?.token === planOwner.token ? planState.value : null;
     const setDnaWeaverPlan = (value: DnaWeaverPlanResponse | null) => setPlanState(value ? { token: planOwner.token, value } : null);
-    const owner = useInputOwnership([selectedSequenceId, sequenceData.sequence, sequenceData.circular, mode, gibsonWorkflow, fragments, goldenGateEnzyme, goldenGateOptions, gibsonMinOverlap, gibsonPreferredOverlap, gibsonMaxOverlap, saveName, saveDescription, ligationCircular]);
+    const owner = useInputOwnership([selectedSequenceId, sequenceData.sequence, sequenceData.circular, mode, gibsonWorkflow, fragments, goldenGateEnzyme, goldenGateOptions, gibsonMinOverlap, gibsonPreferredOverlap, gibsonMaxOverlap, ligationCircular]);
     const result = resultState?.token === owner.token ? resultState.value : (mode === 'gibson' && gibsonWorkflow === 'plan' && dnaWeaverPlan && fragments === dnaWeaverPlan.ordered_fragments ? { product: dnaWeaverPlan.selected_product, saved_sequence: dnaWeaverPlan.saved_sequence || undefined, message: dnaWeaverPlan.message } : null);
     const setResult = (value: AssemblyOperationResponse | null) => setResultState(value ? { token: owner.token, value } : null);
     useEffect(() => { setLoading(null); setPlanning(false); setError(null); }, [owner.token]);
@@ -159,6 +159,11 @@ export function useAssemblyController({
 
     const previewRef = useRef<AbortController | null>(null);
     const planRef = useRef<AbortController | null>(null);
+    const mountedRef = useRef(true);
+    useEffect(() => {
+        mountedRef.current = true;
+        return () => { mountedRef.current = false; };
+    }, []);
     useEffect(() => () => previewRef.current?.abort(), [owner.token]);
     useEffect(() => () => planRef.current?.abort(), [planOwner.token]);
 
@@ -190,9 +195,13 @@ export function useAssemblyController({
 
     const pickSavedFragment = (item: ChooserItem) => {
         savedFragmentLoadsRef.current = savedFragmentLoadsRef.current.then(async () => {
+            if (!mountedRef.current) return;
             try {
-                addSavedFragment(await loadChooserFragment(item));
+                const loaded = await loadChooserFragment(item);
+                if (!mountedRef.current) return;
+                addSavedFragment(loaded);
             } catch (loadError) {
+                if (!mountedRef.current) return;
                 setError(loadError instanceof Error ? loadError.message : 'Unable to load saved fragment');
             }
         });

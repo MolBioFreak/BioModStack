@@ -212,6 +212,8 @@ export function SuggestPlan({ builder = false, goldenGateOptions, selection, seq
             : pasteSequence.trim() ? { name: pasteName.trim() || 'Pasted target', sequence: pasteSequence.toUpperCase().replace(/[^A-Z]/g, ''), circular: pasteCircular } : null;
     // Field edits invalidate recommendations; only an explicit action runs the planner.
     useEffect(() => { request.current++; setGoldenGate(null); setBusy(false); }, [target?.sequence, target?.circular, selectedEnzyme, fragmentCount, boundaries, preparation, fusion, targetLength, minLength, maxLength, avoidRepeats, maxHomopolymerRun, homopolymerBuffer]);
+    useEffect(() => { request.current++; setGibson(null); setBusy(false); }, [target?.sequence, target?.circular, useCurrentSource, sources, overlap, targetTm, minAnneal, minMatch, gibsonFragmentCount, maxSynthesisLength, boundaries]);
+    useEffect(() => { request.current++; setRestriction(null); setRestrictionInput(null); setBusy(false); }, [target?.sequence, target?.circular, useCurrentSource, sources, restrictionEnzymes, backboneStart, backboneEnd, insertStart, insertEnd, vectorPhosphate]);
     useEffect(() => { setPreviewSelection(null); }, [target?.sequence, target?.circular]);
     const editCuts = (cuts: number[]) => { setBoundaries(cuts.join(', ')); setFragmentCount(String(cuts.length + (target?.circular ? 0 : 1))); setGoldenGate(null); };
     const selectedSources: Molecule[] = [...(useCurrentSource ? [current] : []), ...sources];
@@ -301,15 +303,20 @@ export function SuggestPlan({ builder = false, goldenGateOptions, selection, seq
 
     const useRestriction = async (proposal: SuggestRestrictionProposal, index: number) => {
         if (!restrictionInput) return;
+        const mine = ++request.current;
         setBusy(true); setError(null);
         try {
             const { data } = await prepareRestrictionCloning({ request: restrictionInput.body, selection: proposal.selection,
                 name: `${restrictionInput.name} restriction assembly`, idempotency_key: restrictionInput.keys[index] });
-            onUseRestriction(data.assembly_request);
-        } catch (e) { setError(errorText(e)); }
-        finally { setBusy(false); }
+            if (mine === request.current) onUseRestriction(data.assembly_request);
+        } catch (e) { if (mine === request.current) setError(errorText(e)); }
+        finally { if (mine === request.current) setBusy(false); }
     };
-    const copy = (text: string) => { void navigator.clipboard?.writeText(text); };
+    const copy = (text: string) => {
+        const write = navigator.clipboard?.writeText(text);
+        if (!write) return;
+        void write.catch(() => { setError('Clipboard copy failed.'); });
+    };
 
     if (!open) {
         return <button type="button" onClick={() => setOpen(true)} className="rounded border border-slate-600 px-3 py-1.5 text-xs text-slate-200">Suggest plan</button>;
@@ -455,7 +462,7 @@ export function SuggestPlan({ builder = false, goldenGateOptions, selection, seq
             </div>}
             {method === 'golden_gate' && goldenGate && <div className="space-y-2">
                 {goldenGate.proposals.length === 0 && <p className="text-slate-400">No proposals.</p>}
-                <ul className="space-y-2">{goldenGate.proposals.map((p) => <GoldenGateProposal key={p.rank} proposal={p} onUse={onUseGoldenGate} onEdit={editCuts} targetSequence={target?.sequence ?? ''} sourceBoundary={targetChoice === 'selection' && snapshot ? cut => (snapshot.placement.start + cut) % sequenceData.sequence.length : undefined} />)}</ul>
+                <ul className="space-y-2">{goldenGate.proposals.map((p) => <GoldenGateProposal key={p.rank} proposal={p} onUse={onUseGoldenGate} onEdit={editCuts} targetSequence={target?.sequence ?? ''} sourceBoundary={targetChoice === 'selection' && snapshot ? cut => (sequenceData.circular ? (snapshot.placement.start + cut) % sequenceData.sequence.length : snapshot.placement.start + cut) : undefined} />)}</ul>
                 <ul className="text-slate-500">{goldenGate.enzymes.map((e) => <li key={e.enzyme_id}>{e.name}: {e.status}{e.internal_sites != null ? ` · ${e.internal_sites} internal sites` : ''}{e.empirical === 'no empirical data' ? ' · no empirical data' : ''}</li>)}</ul>
                 {goldenGate.diagnostics.map((d, i) => <p key={i} className="text-slate-500">{d}</p>)}
             </div>}

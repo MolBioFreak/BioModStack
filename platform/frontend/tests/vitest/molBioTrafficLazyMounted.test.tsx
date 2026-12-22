@@ -54,7 +54,7 @@ it('real toolkit defers chart/parser modules, retains GC science and real GenBan
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
         const url = String(input);
         if (url === '/api/system/features') {
-            return { ok: true, json: async () => ({ features: { ngs_ont: true } }) };
+            return { ok: true, json: async () => ({ features: { bioxp: false, ngs_ont: true, stats: true, protein_compute: true } }) };
         }
         if (url === '/api/molbio/sequences/imported/ngs-workup?limit=50&offset=0') {
             return { ok: true, json: async () => ({ sequence_id: 'imported', workups: [], has_more: false }) };
