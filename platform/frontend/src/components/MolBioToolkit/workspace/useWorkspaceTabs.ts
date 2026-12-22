@@ -142,9 +142,9 @@ export function useWorkspaceTabs({
             tab.id === activeWorkspaceId
                 ? {
                     ...tab,
-                    title: sequenceData.name || tab.title,
+                    title: tab.exactMolecularRevision ? tab.title : (sequenceData.name || tab.title),
                     sequenceId: selectedSequenceId,
-                    dirty: isDirty,
+                    dirty: tab.exactMolecularRevision ? false : isDirty,
                     historyState,
                     sequenceType: sequenceData.sequenceType,
                 }
@@ -177,9 +177,16 @@ export function useWorkspaceTabs({
         }
     }, [activePanel, rnaStructureResult, sequenceData.circular, sequenceData.sequence, sequenceData.sequenceType]);
 
+    const activeSavedPresent = activeWorkspace?.savedPresent;
     useEffect(() => {
-        if (!isExactMolecularAuthority && canUndo) setIsDirty(true);
-    }, [canUndo, isExactMolecularAuthority]);
+        if (isExactMolecularAuthority) {
+            setIsDirty(false);
+            return;
+        }
+        if (activeSavedPresent) {
+            setIsDirty(historyState.present !== activeSavedPresent);
+        }
+    }, [activeSavedPresent, historyState.present, isExactMolecularAuthority]);
 
     const activateWorkspaceImmediately = useCallback((workspaceId: string) => {
         const workspace = workspaceTabs.find((tab) => tab.id === workspaceId);
@@ -216,6 +223,7 @@ export function useWorkspaceTabs({
             historyState: nextHistory,
             sequenceType: nextSequence.sequenceType,
             exactMolecularRevision: null,
+            savedPresent: (options?.dirty ?? false) ? null : nextHistory.present,
         };
         sequenceLoadControllerRef.current.begin();
         setMolecularQueryForWorkspace(nextTab);
@@ -245,6 +253,7 @@ export function useWorkspaceTabs({
             historyState: nextHistory,
             sequenceType: nextSequence.sequenceType,
             exactMolecularRevision: revision,
+            savedPresent: nextHistory.present,
         }));
         setActiveWorkspaceId(tabId);
         setActiveDisplayStrand(sourceDisplayStrandForSequenceData(nextSequence));
@@ -271,6 +280,7 @@ export function useWorkspaceTabs({
                 historyState: emptyHistory,
                 sequenceType: EMPTY_SEQUENCE.sequenceType,
                 exactMolecularRevision: null,
+                savedPresent: emptyHistory.present,
             }]);
             setActiveWorkspaceId(emptyWorkspaceId);
             setActiveDisplayStrand(sourceDisplayStrandForSequenceData(EMPTY_SEQUENCE));
@@ -337,6 +347,9 @@ export function useWorkspaceTabs({
                 sequence: tab.historyState.present.sequence,
                 circular: tab.historyState.present.circular,
                 sequenceType: tab.historyState.present.sequenceType,
+                sequenceId: tab.sequenceId,
+                revisionId: tab.exactMolecularRevision?.revision_id ?? tab.historyState.present.currentRevisionId ?? null,
+                isDirty: tab.dirty,
             }))
             .filter((target) => Boolean(target.sequence)),
         [activeWorkspaceId, workspaceTabs],

@@ -3,6 +3,7 @@ import { restrictionSpecialCase } from '../../../lib/restrictionSpecialCases';
 import type { RestrictionAnalysisBatch, RestrictionOccurrence } from '../../../lib/restrictionAnalysis';
 import { groupRestrictionLabels } from '../utils/restrictionLabels';
 import {
+    shouldReverseComplementForDisplay,
     transformDirectionForDisplayStrand,
     transformRangeForDisplayStrand,
     type NucleotideDisplayStrand,
@@ -113,18 +114,14 @@ export function buildNickingMapAnnotations({
                     sourceDisplayStrand,
                     resolvedDisplayStrand,
                 );
-                const displayRange = transformRangeForDisplayStrand(
-                    nick.boundary!,
-                    Math.min(sequenceLength, nick.boundary! + 1),
-                    sequenceLength,
-                    sourceDisplayStrand,
-                    resolvedDisplayStrand,
-                );
+                const displayBoundary = shouldReverseComplementForDisplay(sourceDisplayStrand, resolvedDisplayStrand)
+                    ? Math.max(0, Math.min(sequenceLength, sequenceLength - nick.boundary!))
+                    : nick.boundary!;
                 return {
                     name: group.name,
                     description: group.description,
-                    start: displayRange.start,
-                    end: displayRange.end,
+                    start: displayBoundary,
+                    end: Math.min(sequenceLength, displayBoundary + 1),
                     direction: displayDirection,
                     color: displayDirection === 1 ? '#f472b6' : '#a78bfa',
                     type: 'nickase' as const,
@@ -388,7 +385,12 @@ export function buildFilteredTranslations({
 }) {
     if (!visible || !translations) return [];
     const frameFiltered = translations.filter(t => {
-        const baseFrame = (t.frame ?? ((t.start % 3) + 1)) as 1 | 2 | 3;
+        const rawFrame = t.frame !== undefined
+            ? Math.abs(t.frame)
+            : t.strand === -1
+                ? ((((sequenceLength - t.end) % 3) + 3) % 3) + 1
+                : (t.start % 3) + 1;
+        const baseFrame = (rawFrame >= 1 && rawFrame <= 3 ? rawFrame : 1) as 1 | 2 | 3;
         const combinedFrame = (t.strand === 1 ? baseFrame : -baseFrame) as 1 | 2 | 3 | -1 | -2 | -3;
         return visibleFrames.has(combinedFrame);
     });

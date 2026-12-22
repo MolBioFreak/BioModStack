@@ -6,7 +6,7 @@
 import type { SequenceAnalysisTrack } from '../../../lib/api';
 import { getFeatureColor, normalizeFeatureType } from '../featureCatalog';
 import type { AnalysisTrack, Feature, NucleotideSequenceResponse, Primer, SequenceData } from '../types';
-import { dedupeFeatures, featureBounds } from './features';
+import { dedupeFeatures, featureBounds, normalizeLegacyWrappedFeature } from './features';
 import { inferSequenceTypeFromSequence } from './nucleotides';
 import { normalizeStoredPrimerPlacement } from './selectionActions';
 
@@ -14,7 +14,11 @@ export function normalizeFeatureList(features: Feature[]): Feature[] {
     return dedupeFeatures(features);
 }
 
-export function normalizeFeatureRecord(feature: Partial<Feature> & Record<string, UntypedApiValue>, fallbackId: string): Feature {
+export function normalizeFeatureRecord(
+    feature: Partial<Feature> & Record<string, UntypedApiValue>,
+    fallbackId: string,
+    sequenceLength?: number,
+): Feature {
     const rawSegments = Array.isArray(feature.segments)
         ? feature.segments
         : Array.isArray(feature.locations)
@@ -36,7 +40,7 @@ export function normalizeFeatureRecord(feature: Partial<Feature> & Record<string
         : (segments[segments.length - 1]?.end ?? 0);
 
     const normalizedType = normalizeFeatureType(feature.type || 'misc_feature');
-    const normalized: Feature = {
+    const baseNormalized: Feature = {
         id: feature.id || fallbackId,
         name: feature.name || feature.type || 'feature',
         type: normalizedType,
@@ -50,6 +54,10 @@ export function normalizeFeatureRecord(feature: Partial<Feature> & Record<string
         provenance: feature.provenance,
         segments: segments.length > 0 ? segments : undefined,
     };
+
+    const normalized = sequenceLength && sequenceLength > 0
+        ? normalizeLegacyWrappedFeature(baseNormalized, sequenceLength)
+        : baseNormalized;
 
     const bounds = featureBounds(normalized);
     return {
@@ -146,6 +154,7 @@ export function sequenceDataFromApiRecord(seq: NucleotideSequenceResponse): Sequ
         features: normalizeFeatureList((seq.features || []).map((feature: Feature, index: number) => normalizeFeatureRecord(
             feature as Feature & Record<string, UntypedApiValue>,
             feature.id || `loaded_feature_${index}`,
+            seq.sequence.length,
         ))),
         primers: (seq.primers || []).map((primer: Primer, index: number) => normalizePrimerRecord(
             primer as Primer & Record<string, UntypedApiValue>,
@@ -162,6 +171,7 @@ export function sequenceDataFromApiRecord(seq: NucleotideSequenceResponse): Sequ
         operation: seq.operation ?? null,
         operationParams: seq.operation_params ?? null,
         version: seq.version ?? null,
+        currentRevisionId: seq.current_revision_id ?? null,
     };
 }
 

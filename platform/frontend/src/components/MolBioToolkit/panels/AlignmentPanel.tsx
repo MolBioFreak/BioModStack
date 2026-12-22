@@ -1,14 +1,16 @@
 import { useInputOwnership } from './useInputOwnership';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
     alignMolBioSequences,
-    api,
-    fetchJobs,
+    fetchCompletedNgsRuns,
+    fetchNgsRunConsensus,
+    saveMolBioAlignment,
+    type CompletedNgsRunItem,
     type SequenceAlignmentResult,
 } from '../../../lib/api';
 import {
     consumeMolBioAlignmentHandoff,
-    isNgsJob,
+    ngsResultHref,
 } from '../../../lib/ngsResultRouting';
 import type {
     AlignmentComparisonTarget,
@@ -153,87 +155,121 @@ export function AlignmentPanel({
     onHighlight,
     onAddFeatures,
     comparisonTargets = [],
+    selectedSequenceId = null,
+    selectedExactRevisionId = null,
+    isDirty = false,
+    readOnly = false,
+    sequencingEnabled = true,
+    ngsHandoffHref,
+    savedAlignmentRecord = null,
+    onClearSavedAlignmentRecord,
+    initialDraft = null,
+    onDraftChange,
 }: AlignmentPanelProps) {
-    const [referenceScope, setReferenceScope] = useState<'full' | 'selection'>('full');
-    const [mode, setMode] = useState<AlignmentMode>('placement');
-    const [strand, setStrand] = useState<StrandMode>('auto');
-    const [circularReference, setCircularReference] = useState(sequenceData.circular);
-    const [ngsHandoff] = useState(() => consumeMolBioAlignmentHandoff());
-    const [comparisonTargetId, setComparisonTargetId] = useState('');
-    const [queryName, setQueryName] = useState(() => ngsHandoff?.queryName ?? '');
-    const [queryRaw, setQueryRaw] = useState(() => ngsHandoff?.querySequence ?? '');
+    const [referenceScope, setReferenceScope] = useState<'full' | 'selection'>(() => initialDraft?.referenceScope ?? 'full');
+    const [mode, setMode] = useState<AlignmentMode>(() => initialDraft?.mode ?? 'placement');
+    const [strand, setStrand] = useState<StrandMode>(() => initialDraft?.strand ?? 'auto');
+    const [circularReference, setCircularReference] = useState(() => initialDraft?.circularReference ?? sequenceData.circular);
+    const [ngsHandoff] = useState(() => (initialDraft?.queryRaw ? null : consumeMolBioAlignmentHandoff(selectedSequenceId)));
+    const [comparisonTargetId, setComparisonTargetId] = useState(() => initialDraft?.comparisonTargetId ?? '');
+    const [queryName, setQueryName] = useState(() => initialDraft?.queryName ?? ngsHandoff?.queryName ?? '');
+    const [queryRaw, setQueryRaw] = useState(() => initialDraft?.queryRaw ?? ngsHandoff?.querySequence ?? '');
     const [ngsLoadNotice, setNgsLoadNotice] = useState<string | null>(() => (
-        ngsHandoff
-            ? `Loaded ${ngsHandoff.queryName}${ngsHandoff.sourceJobId ? ` from NGS run ${ngsHandoff.sourceJobId}` : ''}.`
-            : null
+        initialDraft?.ngsLoadNotice !== undefined
+            ? initialDraft.ngsLoadNotice
+            : ngsHandoff
+                ? `Loaded ${ngsHandoff.queryName}${ngsHandoff.sourceJobId ? ` from NGS run ${ngsHandoff.sourceJobId}` : ''}.`
+                : null
     ));
-    const [ngsJobs, setNgsJobs] = useState<Array<{ id: string; name: string }>>([]);
+    const [ngsJobs, setNgsJobs] = useState<CompletedNgsRunItem[]>([]);
     const [ngsJobsLoaded, setNgsJobsLoaded] = useState(false);
     const [ngsJobsLoading, setNgsJobsLoading] = useState(false);
-    const [selectedNgsJobId, setSelectedNgsJobId] = useState('');
+    const [ngsJobsError, setNgsJobsError] = useState<string | null>(null);
+    const [selectedNgsJobId, setSelectedNgsJobId] = useState(() => initialDraft?.selectedNgsJobId ?? ngsHandoff?.sourceJobId ?? '');
+    const [selectedNgsRunStatus, setSelectedNgsRunStatus] = useState<string | null>(null);
     const [ngsJobLoading, setNgsJobLoading] = useState(false);
+    const [savingAlignment, setSavingAlignment] = useState(false);
+    const [savedReceipt, setSavedReceipt] = useState<SavedAlignmentDetail | null>(null);
+    const [saveError, setSaveError] = useState<string | null>(null);
 
-    const loadCompletedNgsJobs = async () => {
-        if (ngsJobsLoaded || ngsJobsLoading) return;
+    const manualEditCountRef = useRef(0);
+    const ngsJobsAbortRef = useRef<AbortController | null>(null);
+    const ngsConsensusAbortRef = useRef<AbortController | null>(null);
+    const alignAbortRef = useRef<AbortController | null>(null);
+
+    useEffect(() => () => {
+        ngsJobsAbortRef.current?.abort();
+        ngsConsensusAbortRef.current?.abort();
+        alignAbortRef.current?.abort();
+    }, []);
+
+    // If selectedSequenceId arrives after mount, consume any matching target-bound NGS handoff.
+    useEffect(() => {
+        if (!selectedSequenceId || queryRaw.trim() || manualEditCountRef.current > 0) return;
+        const pending = consumeMolBioAlignmentHandoff(selectedSequenceId);
+        if (!pending) return;
+        setQueryName(pending.queryName);
+        setQueryRaw(pending.querySequence);
+        if (pending.sourceJobId) setSelectedNgsJobId(pending.sourceJobId);
+        setNgsLoadNotice(
+            `Loaded ${pending.queryName}${pending.sourceJobId ? ` from NGS run ${pending.sourceJobId}` : ''}.`,
+        );
+    }, [queryRaw, selectedSequenceId]);
+
+    const loadCompletedNgsJobs = async (force = false) => {
+        if (sequencingEnabled === false) return;
+        if ((!force && ngsJobsLoaded) || ngsJobsLoading) return;
+        ngsJobsAbortRef.current?.abort();
+        const controller = new AbortController();
+        ngsJobsAbortRef.current = controller;
         setNgsJobsLoading(true);
+        setNgsJobsError(null);
         try {
-            const res = await fetchJobs({ status: 'completed', limit: 50 });
-            const items = (res.data?.jobs ?? [])
-                .filter((job) => isNgsJob(job))
-                .map((job) => ({ id: job.id, name: job.name || job.id }));
+            const items = await fetchCompletedNgsRuns(controller.signal);
+            if (controller.signal.aborted) return;
             setNgsJobs(items);
             setNgsJobsLoaded(true);
-        } catch {
-            setNgsJobsLoaded(true);
+        } catch (err) {
+            if (controller.signal.aborted) return;
+            setNgsJobsError(err instanceof Error ? err.message : 'Failed to load completed NGS runs.');
         } finally {
-            setNgsJobsLoading(false);
+            if (!controller.signal.aborted) setNgsJobsLoading(false);
         }
     };
 
     const loadConsensusFromNgsJob = async (jobId: string) => {
         setSelectedNgsJobId(jobId);
+        setSelectedNgsRunStatus(null);
         if (!jobId) return;
+        ngsConsensusAbortRef.current?.abort();
+        const controller = new AbortController();
+        ngsConsensusAbortRef.current = controller;
+        const editVersionBeforeFetch = manualEditCountRef.current;
         setNgsJobLoading(true);
         setError(null);
         try {
-            const summaryResp = await api.get<{
-                summary?: { sample?: string; consensus?: { name?: string; sequence?: string } };
-            }>(`/api/jobs/${encodeURIComponent(jobId)}/ngs-plasmid-summary`);
-            const consensusSeq = summaryResp.data?.summary?.consensus?.sequence;
-            if (typeof consensusSeq === 'string' && consensusSeq.trim()) {
-                const label = summaryResp.data?.summary?.sample || summaryResp.data?.summary?.consensus?.name || `NGS consensus (${jobId})`;
-                setQueryName(label);
-                setQueryRaw(consensusSeq);
-                setNgsLoadNotice(`Loaded consensus from NGS run ${label}.`);
+            const consensus = await fetchNgsRunConsensus(jobId, controller.signal);
+            if (controller.signal.aborted) return;
+            const jobMeta = ngsJobs.find((j) => j.id === jobId);
+            const label = consensus.source === 'artifact_fasta' && jobMeta?.name
+                ? jobMeta.name
+                : consensus.label;
+            setSelectedNgsRunStatus(consensus.status);
+            if (manualEditCountRef.current !== editVersionBeforeFetch) {
+                setNgsLoadNotice(`Consensus for ${label} finished loading, but your manual query edits were kept.`);
                 return;
             }
-            throw new Error('No consensus sequence published in plasmid summary.');
-        } catch {
-            try {
-                const artifactsResp = await api.get<{
-                    artifacts?: Array<{ kind?: string; relative_path?: string; state?: string; url?: string | null }>;
-                }>(`/api/jobs/${encodeURIComponent(jobId)}/ngs-artifacts`);
-                const consensusArt = (artifactsResp.data?.artifacts ?? []).find(
-                    (a) => a.state === 'present' && a.url && (
-                        a.kind === 'consensus'
-                        || (a.relative_path ?? '').endsWith('.final.fasta')
-                        || (a.relative_path ?? '').endsWith('fastq_consensus.fasta')
-                    ),
-                );
-                if (!consensusArt?.url) {
-                    setError('Selected NGS run has no published consensus FASTA artifact.');
-                    return;
-                }
-                const fastaResp = await api.get<string>(consensusArt.url, { responseType: 'text' });
-                const jobLabel = ngsJobs.find((j) => j.id === jobId)?.name || jobId;
-                setQueryName(jobLabel);
-                setQueryRaw(typeof fastaResp.data === 'string' ? fastaResp.data : String(fastaResp.data ?? ''));
-                setNgsLoadNotice(`Loaded consensus FASTA from NGS run ${jobLabel}.`);
-            } catch {
-                setError('Could not load consensus sequence from the selected NGS run.');
-            }
+            setComparisonTargetId('');
+            setQueryName(label);
+            setQueryRaw(consensus.sequence);
+            setNgsLoadNotice(
+                `Loaded consensus ${consensus.source === 'artifact_fasta' ? 'FASTA ' : ''}from NGS run ${label}.`,
+            );
+        } catch (err) {
+            if (controller.signal.aborted) return;
+            setError(err instanceof Error ? err.message : 'Could not load consensus sequence from the selected NGS run.');
         } finally {
-            setNgsJobLoading(false);
+            if (!controller.signal.aborted) setNgsJobLoading(false);
         }
     };
     const [matchScore, setMatchScore] = useState(2);
@@ -242,7 +278,9 @@ export function AlignmentPanel({
     const [gapExtendScore, setGapExtendScore] = useState(-1);
     const [loading, setLoading] = useState(false);
     const [error, setError] = useState<string | null>(null);
-    const [resultState, setResultState] = useState<{ token: object; value: SequenceAlignmentResult } | null>(null);
+    const [resultState, setResultState] = useState<{ token: object | 'initial-draft'; value: SequenceAlignmentResult } | null>(() => (
+        initialDraft?.result ? { token: 'initial-draft', value: initialDraft.result as SequenceAlignmentResult } : null
+    ));
 
     const selectionSnapshot = useMemo(() => createSelectionSnapshot(
         selection,
@@ -296,10 +334,47 @@ export function AlignmentPanel({
     const referenceOffset = referenceScope === 'selection' && selectionRange ? selectionRange.start : 0;
     const parsedQuery = useMemo(() => parseSequenceInput(queryRaw), [queryRaw]);
     const submittedQueryName = resolveSubmittedQueryName(queryName, parsedQuery.name);
-    const owner = useInputOwnership([sequenceData.sequence, sequenceData.name, sequenceData.circular, referenceSequence, referenceOffset, referenceScope, circularReference, queryRaw, parsedQuery.sequence, submittedQueryName, mode, strand, matchScore, mismatchScore, gapOpenScore, gapExtendScore]);
-    const result = resultState?.token === owner.token ? resultState.value : null;
+    const owner = useInputOwnership([sequenceData.sequence, sequenceData.name, sequenceData.circular, referenceSequence, referenceOffset, referenceScope, circularReference, queryRaw, parsedQuery.sequence, mode, strand, matchScore, mismatchScore, gapOpenScore, gapExtendScore]);
+    const initialTokenRef = useRef(owner.token);
+    const result = resultState && (
+        resultState.token === owner.token
+        || (resultState.token === 'initial-draft' && owner.token === initialTokenRef.current)
+    ) ? resultState.value : null;
     const alignmentDisplayName = getAlignmentDisplayName(result?.query_name ?? submittedQueryName);
-    useEffect(() => { setLoading(false); setError(null); }, [owner.token]);
+    useEffect(() => {
+        setLoading(false);
+        setError(null);
+        setSavedReceipt(null);
+        setSaveError(null);
+    }, [owner.token]);
+
+    useEffect(() => {
+        if (!onDraftChange) return;
+        onDraftChange({
+            referenceScope,
+            mode,
+            strand,
+            circularReference,
+            comparisonTargetId,
+            queryName,
+            queryRaw,
+            selectedNgsJobId,
+            ngsLoadNotice,
+            result,
+        });
+    }, [
+        circularReference,
+        comparisonTargetId,
+        mode,
+        ngsLoadNotice,
+        onDraftChange,
+        queryName,
+        queryRaw,
+        referenceScope,
+        result,
+        selectedNgsJobId,
+        strand,
+    ]);
     const invalidQuery = parsedQuery.invalidCharacters.length > 0;
     const multipleQueryRecords = queryRaw.split(/\r?\n/).filter(line => line.trimStart().startsWith('>')).length > 1;
     const effectiveCircularReference = mode !== 'global' && referenceScope === 'full' && circularReference && sequenceData.circular;
@@ -331,6 +406,71 @@ export function AlignmentPanel({
         return undefined;
     }, [baseHighlights, onHighlight]);
 
+    const selectedComparisonTarget = useMemo(
+        () => comparisonTargets.find((item) => item.id === comparisonTargetId) ?? null,
+        [comparisonTargetId, comparisonTargets],
+    );
+    const referenceRevisionId = selectedExactRevisionId ?? sequenceData.currentRevisionId ?? null;
+    const queryMatchesTarget = Boolean(
+        selectedComparisonTarget
+        && !selectedComparisonTarget.isDirty
+        && parsedQuery.sequence === parseSequenceInput(selectedComparisonTarget.sequence).sequence,
+    );
+    const querySequenceId = queryMatchesTarget ? (selectedComparisonTarget?.sequenceId ?? null) : null;
+    const queryRevisionId = queryMatchesTarget ? (selectedComparisonTarget?.revisionId ?? null) : null;
+    const canSaveAlignment = Boolean(
+        result
+        && !readOnly
+        && !isDirty
+        && selectedSequenceId
+        && referenceRevisionId
+        && querySequenceId
+        && queryRevisionId,
+    );
+    const saveAlignmentDisabledReason = useMemo(() => {
+        if (readOnly) return 'Read-only mode: saving new alignment records is disabled.';
+        if (isDirty) return 'Save the current reference construct before saving this alignment.';
+        if (!selectedSequenceId || !referenceRevisionId) {
+            return 'Reference construct must be saved with an immutable revision before saving this alignment.';
+        }
+        if (!querySequenceId || !queryRevisionId) {
+            return 'Select a saved open workspace tab (without unsaved edits) as the query to save an immutable alignment record.';
+        }
+        return null;
+    }, [isDirty, queryRevisionId, querySequenceId, readOnly, referenceRevisionId, selectedSequenceId]);
+
+    const handleSaveAlignment = async () => {
+        if (!canSaveAlignment || !selectedSequenceId || !referenceRevisionId || !querySequenceId || !queryRevisionId) return;
+        setSavingAlignment(true);
+        setSaveError(null);
+        try {
+            const response = await saveMolBioAlignment({
+                title: `${referenceName} vs ${alignmentDisplayName}`,
+                reference_sequence_id: selectedSequenceId,
+                reference_revision_id: referenceRevisionId,
+                query_sequence_id: querySequenceId,
+                query_revision_id: queryRevisionId,
+                reference_start: referenceScope === 'selection' && selectionRange ? selectionRange.start : null,
+                reference_end: referenceScope === 'selection' && selectionRange ? selectionRange.end : null,
+                settings: {
+                    mode,
+                    strand,
+                    circular_reference: effectiveCircularReference,
+                    match_score: matchScore,
+                    mismatch_score: mismatchScore,
+                    gap_open_score: gapOpenScore,
+                    gap_extend_score: gapExtendScore,
+                },
+                idempotency_key: `molbio-align-save-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`,
+            });
+            setSavedReceipt(response.data);
+        } catch (err) {
+            setSaveError(err instanceof Error ? err.message : 'Failed to save alignment.');
+        } finally {
+            setSavingAlignment(false);
+        }
+    };
+
     const canRun = Boolean(referenceSequence) && Boolean(parsedQuery.sequence) && !invalidQuery && !multipleQueryRecords;
 
     const runAlignment = async () => {
@@ -343,6 +483,9 @@ export function AlignmentPanel({
             return;
         }
 
+        alignAbortRef.current?.abort();
+        const controller = new AbortController();
+        alignAbortRef.current = controller;
         setLoading(true);
         setError(null);
         try {
@@ -361,16 +504,20 @@ export function AlignmentPanel({
                     gap_extend_score: gapExtendScore,
                 },
             });
-            if (owner.isCurrent()) setResultState({ token: owner.token, value: response.data });
+            if (!controller.signal.aborted && owner.isCurrent()) {
+                setResultState({ token: owner.token, value: response.data });
+            }
         } catch (alignmentError) {
-            if (owner.isCurrent()) setError(alignmentError instanceof Error ? alignmentError.message : 'Alignment failed');
+            if (!controller.signal.aborted && owner.isCurrent()) {
+                setError(alignmentError instanceof Error ? alignmentError.message : 'Alignment failed');
+            }
         } finally {
-            if (owner.isCurrent()) setLoading(false);
+            if (!controller.signal.aborted && owner.isCurrent()) setLoading(false);
         }
     };
 
     const annotateVariants = () => {
-        if (!result || result.variants.length === 0) return;
+        if (readOnly || !result || result.variants.length === 0) return;
 
         const features = result.variants.flatMap((variant, index) => {
             const absoluteStart = referenceOffset + variant.start;
@@ -447,13 +594,154 @@ export function AlignmentPanel({
         onAddFeatures(features);
     };
 
+    if (savedAlignmentRecord) {
+        const storedResult = savedAlignmentRecord.has_full_result && savedAlignmentRecord.result
+            ? (savedAlignmentRecord.result as unknown as SequenceAlignmentResult)
+            : null;
+        const savedRefOffset = savedAlignmentRecord.reference_start ?? 0;
+        const savedBlocks = storedResult
+            ? alignmentBlocks(
+                storedResult,
+                70,
+                savedAlignmentRecord.reference_start == null && savedAlignmentRecord.reference_end == null
+                    ? storedResult.reference_sequence?.length
+                    : undefined,
+            )
+            : [];
+        return (
+            <div className="space-y-4 p-3 text-sm" aria-label="Saved alignment record">
+                <div className="rounded-xl border border-amber-500/60 bg-amber-950/30 p-3">
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                        <div>
+                            <div className="text-[11px] uppercase tracking-[0.12em] text-amber-300">
+                                Saved alignment · Read-only
+                            </div>
+                            <h4 className="mt-1 font-semibold text-slate-100">{savedAlignmentRecord.title}</h4>
+                            <div className="mt-1 text-xs text-slate-300">
+                                Ref: {savedAlignmentRecord.reference_name || savedAlignmentRecord.reference_sequence_id}
+                                {' '}vs Query: {savedAlignmentRecord.query_name || savedAlignmentRecord.query_sequence_id}
+                            </div>
+                            <div className="mt-1 text-xs text-slate-400">
+                                Saved {new Date(savedAlignmentRecord.created_at).toLocaleString()} · Operation <code>{savedAlignmentRecord.operation_id}</code>
+                            </div>
+                        </div>
+                        {onClearSavedAlignmentRecord && (
+                            <button
+                                type="button"
+                                onClick={onClearSavedAlignmentRecord}
+                                className="rounded border border-slate-600 bg-slate-800 px-2.5 py-1 text-xs font-medium text-slate-200 hover:bg-slate-700"
+                            >
+                                New Alignment
+                            </button>
+                        )}
+                    </div>
+                </div>
+
+                <div className="grid grid-cols-3 gap-2">
+                    <div className="rounded-xl border border-slate-700 bg-slate-900/50 p-3">
+                        <div className="text-[11px] uppercase tracking-[0.12em] text-slate-500">Identity</div>
+                        <div className="mt-1 text-lg font-semibold text-slate-100">{savedAlignmentRecord.identity_pct.toFixed(2)}%</div>
+                    </div>
+                    <div className="rounded-xl border border-slate-700 bg-slate-900/50 p-3">
+                        <div className="text-[11px] uppercase tracking-[0.12em] text-slate-500">Score</div>
+                        <div className="mt-1 text-lg font-semibold text-slate-100">{savedAlignmentRecord.score.toFixed(1)}</div>
+                    </div>
+                    <div className="rounded-xl border border-slate-700 bg-slate-900/50 p-3">
+                        <div className="text-[11px] uppercase tracking-[0.12em] text-slate-500">Variants</div>
+                        <div className="mt-1 text-lg font-semibold text-slate-100">{savedAlignmentRecord.variant_count}</div>
+                    </div>
+                </div>
+
+                {storedResult ? (
+                    <>
+                        <div className="rounded-xl border border-slate-700 bg-slate-900/50 p-3">
+                            <div className="flex items-center justify-between">
+                                <div>
+                                    <div className="font-medium text-slate-200">Variant Calls</div>
+                                    <div className="mt-1 text-xs text-slate-500">
+                                        {(storedResult.variants ?? []).length} difference event{(storedResult.variants ?? []).length === 1 ? '' : 's'}
+                                    </div>
+                                </div>
+                                <button
+                                    type="button"
+                                    disabled
+                                    title="Saved alignments are read-only."
+                                    className="rounded-lg bg-amber-600 px-3 py-2 text-xs font-medium text-white opacity-50"
+                                >
+                                    Annotate Variants
+                                </button>
+                            </div>
+                            <div className="mt-3 max-h-48 space-y-2 overflow-y-auto">
+                                {(storedResult.variants ?? []).length === 0 ? (
+                                    <div className="text-xs text-slate-500">No mismatches or indels within the aligned span.</div>
+                                ) : (storedResult.variants ?? []).map((variant) => (
+                                    <div
+                                        key={`${variant.type}:${variant.start}:${variant.end}:${variant.query}`}
+                                        className="rounded-lg border border-slate-800 bg-slate-950/70 px-3 py-2 text-xs"
+                                    >
+                                        <div className="flex items-center justify-between gap-3">
+                                            <span className="font-medium text-slate-200">{variant.label}</span>
+                                            <span className="uppercase text-slate-500">{variant.type}</span>
+                                        </div>
+                                        <div className="mt-1 text-slate-400">
+                                            Ref {formatHalfOpenSpan(savedRefOffset + variant.start, savedRefOffset + variant.end, Boolean(variant.reference_wraps_origin))}
+                                            {' '}• Query {formatHalfOpenSpan(variant.query_start, variant.query_end)}
+                                        </div>
+                                    </div>
+                                ))}
+                            </div>
+                        </div>
+
+                        <div className="rounded-xl border border-slate-700 bg-slate-950/70 p-3">
+                            <div className="mb-2 font-medium text-slate-200">Rendered Alignment</div>
+                            <div className="max-h-[26rem] space-y-3 overflow-auto font-mono text-xs">
+                                {savedBlocks.map((block) => (
+                                    <div key={`${block.referenceStart}:${block.queryStart}`} className="space-y-1 rounded border border-slate-800 bg-slate-900/60 p-2">
+                                        <div className="text-slate-300">
+                                            <span className="mr-3 inline-block w-20 text-slate-500">Ref {block.reference.replace(/-/g, '').length ? block.referenceStart + savedRefOffset + 1 : '—'}</span>
+                                            {block.reference}
+                                            <span className="ml-3 text-slate-500">{block.reference.replace(/-/g, '').length ? block.referenceEnd + savedRefOffset : '—'}</span>
+                                        </div>
+                                        <div>
+                                            <span className="mr-3 inline-block w-20 text-slate-600"> </span>
+                                            <span className="text-emerald-300">{block.midline}</span>
+                                        </div>
+                                        <div className="text-cyan-200">
+                                            <span className="mr-3 inline-block w-20 text-slate-500">Qry {block.query.replace(/-/g, '').length ? block.queryStart + 1 : '—'}</span>
+                                            {block.query}
+                                            <span className="ml-3 text-slate-500">{block.query.replace(/-/g, '').length ? block.queryEnd : '—'}</span>
+                                        </div>
+                                    </div>
+                                ))}
+                            </div>
+                        </div>
+                    </>
+                ) : (
+                    <div className="rounded-xl border border-slate-700 bg-slate-900/50 p-3 text-xs text-slate-300">
+                        This legacy saved alignment record stored summary metrics only (score, identity, and variant count) and does not include base-by-base alignment blocks.
+                    </div>
+                )}
+            </div>
+        );
+    }
+
     return (
         <div className="space-y-4 p-3 text-sm">
-            <div>
-                <h4 className="font-semibold text-slate-200">Alignment</h4>
-                <p className="mt-1 text-xs leading-5 text-slate-500">
-                    Compare a query sequence with the current construct.
-                </p>
+            <div className="flex flex-wrap items-start justify-between gap-2">
+                <div>
+                    <h4 className="font-semibold text-slate-200">Alignment</h4>
+                    <p className="mt-1 text-xs leading-5 text-slate-500">
+                        Compare a query sequence with the current construct.
+                    </p>
+                </div>
+                {sequencingEnabled !== false && ngsHandoffHref && (
+                    <a
+                        href={ngsHandoffHref}
+                        className="rounded border border-cyan-700/60 bg-cyan-950/40 px-2.5 py-1 text-xs font-medium text-cyan-200 hover:bg-cyan-900/50"
+                    >
+                        Compare in NGS
+                    </a>
+                )}
             </div>
 
             <details className="rounded-xl border border-slate-800 bg-slate-950/60 p-3 text-xs leading-5 text-slate-400">
@@ -543,27 +831,54 @@ export function AlignmentPanel({
                             ))}
                         </select>
                     </label>
-                    <label className="space-y-1">
-                        <span className="text-[11px] uppercase tracking-[0.12em] text-slate-500">Load NGS run consensus</span>
-                        <select
-                            aria-label="Load NGS run consensus"
-                            value={selectedNgsJobId}
-                            onFocus={() => void loadCompletedNgsJobs()}
-                            onClick={() => void loadCompletedNgsJobs()}
-                            disabled={ngsJobLoading}
-                            onChange={(event) => void loadConsensusFromNgsJob(event.target.value)}
-                            className="w-full rounded border border-slate-600 bg-slate-800 px-2 py-1.5 disabled:opacity-50"
-                        >
-                            <option value="">
-                                {ngsJobsLoading ? 'Loading completed NGS runs…' : ngsJobLoading ? 'Loading consensus…' : 'Select completed NGS run…'}
-                            </option>
-                            {ngsJobs.map((job) => (
-                                <option key={job.id} value={job.id}>
-                                    {job.name}
-                                </option>
-                            ))}
-                        </select>
-                    </label>
+                    {sequencingEnabled !== false && (
+                        <div className="space-y-1">
+                            <label className="block space-y-1">
+                                <span className="text-[11px] uppercase tracking-[0.12em] text-slate-500">Load NGS run consensus</span>
+                                <select
+                                    aria-label="Load NGS run consensus"
+                                    value={selectedNgsJobId}
+                                    onFocus={() => void loadCompletedNgsJobs()}
+                                    onClick={() => void loadCompletedNgsJobs()}
+                                    disabled={ngsJobLoading}
+                                    onChange={(event) => void loadConsensusFromNgsJob(event.target.value)}
+                                    className="w-full rounded border border-slate-600 bg-slate-800 px-2 py-1.5 disabled:opacity-50"
+                                >
+                                    <option value="">
+                                        {ngsJobsLoading ? 'Loading completed NGS runs…' : ngsJobLoading ? 'Loading consensus…' : 'Select completed NGS run…'}
+                                    </option>
+                                    {ngsJobs.map((job) => (
+                                        <option key={job.id} value={job.id}>
+                                            {job.name}
+                                        </option>
+                                    ))}
+                                </select>
+                            </label>
+                            {ngsJobsError && (
+                                <div role="alert" className="flex items-center justify-between gap-2 text-xs text-red-300">
+                                    <span>{ngsJobsError}</span>
+                                    <button
+                                        type="button"
+                                        onClick={() => void loadCompletedNgsJobs(true)}
+                                        className="shrink-0 underline hover:text-red-200"
+                                    >
+                                        Retry
+                                    </button>
+                                </div>
+                            )}
+                            {selectedNgsJobId && (
+                                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
+                                    <span>Run status: {selectedNgsRunStatus ?? 'completed'}</span>
+                                    <a
+                                        href={ngsResultHref(selectedNgsJobId)}
+                                        className="text-cyan-300 underline hover:text-cyan-200"
+                                    >
+                                        Open full run in NGS
+                                    </a>
+                                </div>
+                            )}
+                        </div>
+                    )}
                     <label className="space-y-1">
                         <span className="text-[11px] uppercase tracking-[0.12em] text-slate-500">Strand</span>
                         <select
@@ -662,7 +977,10 @@ export function AlignmentPanel({
                     <span className="text-[11px] uppercase tracking-[0.12em] text-slate-500">Query sequence</span>
                     <textarea
                         value={queryRaw}
-                        onChange={(event) => setQueryRaw(event.target.value)}
+                        onChange={(event) => {
+                            manualEditCountRef.current += 1;
+                            setQueryRaw(event.target.value);
+                        }}
                         rows={8}
                         className="w-full rounded border border-slate-600 bg-slate-800 px-3 py-2 font-mono text-xs"
                     />
@@ -694,8 +1012,23 @@ export function AlignmentPanel({
             {result && (
                 <>
                     <div className="rounded-xl border border-slate-700 bg-slate-900/50 px-3 py-3">
-                        <div className="text-[11px] uppercase tracking-[0.12em] text-slate-500">Sequence alignment</div>
-                        <div className="mt-1 text-sm font-medium text-amber-200">{alignmentDisplayName}</div>
+                        <div className="flex flex-wrap items-start justify-between gap-2">
+                            <div>
+                                <div className="text-[11px] uppercase tracking-[0.12em] text-slate-500">Sequence alignment</div>
+                                <div className="mt-1 text-sm font-medium text-amber-200">{alignmentDisplayName}</div>
+                            </div>
+                            {!readOnly && (
+                                <button
+                                    type="button"
+                                    onClick={() => void handleSaveAlignment()}
+                                    disabled={!canSaveAlignment || savingAlignment}
+                                    title={saveAlignmentDisabledReason ?? 'Save this alignment against immutable reference and query revisions'}
+                                    className="rounded-lg border border-emerald-600 bg-emerald-950/60 px-3 py-1.5 text-xs font-medium text-emerald-200 transition-colors hover:bg-emerald-900/60 disabled:cursor-not-allowed disabled:opacity-50"
+                                >
+                                    {savingAlignment ? 'Saving…' : 'Save Alignment'}
+                                </button>
+                            )}
+                        </div>
                         <div className="mt-2 text-xs text-slate-400">
                             {result.mode} • {result.strand} strand • Ref {formatHalfOpenSpan(referenceOffset + result.reference_start, referenceOffset + result.reference_end, Boolean(result.reference_wraps_origin))}
                             {' '}• Query {formatHalfOpenSpan(result.query_start, result.query_end)}
@@ -704,6 +1037,20 @@ export function AlignmentPanel({
                             Query positions refer to its reverse complement, including the difference events below.
                             {result.query_input_start != null && result.query_input_end != null && <> Original query interval: {formatHalfOpenSpan(result.query_input_start, result.query_input_end)}.</>}
                         </p>}
+                        {!canSaveAlignment && !readOnly && saveAlignmentDisabledReason && (
+                            <p className="mt-2 text-xs text-slate-400">{saveAlignmentDisabledReason}</p>
+                        )}
+                        {saveError && (
+                            <p role="alert" className="mt-2 text-xs text-red-300">{saveError}</p>
+                        )}
+                        {savedReceipt && (
+                            <div role="status" className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded border border-emerald-700/60 bg-emerald-950/40 px-2.5 py-1.5 text-xs text-emerald-200">
+                                <span>Saved alignment <code>{savedReceipt.operation_id}</code>.</span>
+                                <a href={savedReceipt.reopen_href} className="underline hover:text-emerald-100">
+                                    Reopen saved alignment
+                                </a>
+                            </div>
+                        )}
                     </div>
 
                     <div className="grid grid-cols-2 gap-2">
@@ -752,7 +1099,8 @@ export function AlignmentPanel({
                             </div>
                             <button
                                 onClick={annotateVariants}
-                                disabled={result.variants.length === 0}
+                                disabled={readOnly || result.variants.length === 0}
+                                title={readOnly ? 'Read-only mode: annotating variants is disabled.' : undefined}
                                 className="rounded-lg bg-amber-600 px-3 py-2 text-xs font-medium text-white transition-colors hover:bg-amber-500 disabled:opacity-50"
                             >
                                 Annotate Variants

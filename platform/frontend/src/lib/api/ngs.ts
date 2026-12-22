@@ -1,7 +1,9 @@
+import { isAxiosError } from 'axios';
 import type { ExecutionPolicy } from '../executionPolicy';
+import { isNgsJob, NGS_MODEL_IDS_LIST } from '../ngsResultRouting';
 import { api } from './http';
 import { jobLaunchContextConfig } from './httpInternal';
-import { prepareExecutionPlacement } from './jobs';
+import { fetchJobs, prepareExecutionPlacement } from './jobs';
 import type { ExecutionPlacement, Job } from './typesJobs';
 
 export interface OntManagedReferenceRequest {
@@ -390,3 +392,118 @@ export interface SequenceQcManifest {
 
 export const fetchSequenceQcManifest = (jobId: string) =>
     api.get<SequenceQcManifest>(`/api/jobs/${encodeURIComponent(jobId)}/sequence-qc-manifest`);
+
+export interface CompletedNgsRunItem {
+    id: string;
+    name: string;
+    status: string;
+    model_id?: string | null;
+    created_at?: string | null;
+}
+
+export interface NgsRunConsensusResult {
+    sequence: string;
+    label: string;
+    source: 'plasmid_summary' | 'artifact_fasta';
+    jobId: string;
+    status: string;
+}
+
+export const fetchCompletedNgsRuns = async (signal?: AbortSignal): Promise<CompletedNgsRunItem[]> => {
+    const res = await fetchJobs(
+        {
+            status: 'completed',
+            model_ids: [...NGS_MODEL_IDS_LIST],
+            limit: 50,
+            summary: true,
+        },
+        undefined,
+        signal,
+    );
+    return (res.data?.jobs ?? [])
+        .filter((job) => isNgsJob(job))
+        .map((job) => ({
+            id: job.id,
+            name: job.name || job.id,
+            status: job.status || 'completed',
+            model_id: job.model_id ?? null,
+            created_at: job.created_at ?? null,
+        }));
+};
+
+export const fetchNgsRunConsensus = async (
+    jobId: string,
+    signal?: AbortSignal,
+): Promise<NgsRunConsensusResult> => {
+    let summaryMissing = false;
+    try {
+        const summaryResp = await api.get<{
+            summary?: {
+                sample?: string;
+                status?: string;
+                consensus?: { name?: string; sequence?: string };
+            };
+        }>(`/api/jobs/${encodeURIComponent(jobId)}/ngs-plasmid-summary`, { signal });
+        const consensusSeq = summaryResp.data?.summary?.consensus?.sequence;
+        if (typeof consensusSeq === 'string' && consensusSeq.trim()) {
+            const label = summaryResp.data?.summary?.sample
+                || summaryResp.data?.summary?.consensus?.name
+                || `NGS consensus (${jobId})`;
+            return {
+                sequence: consensusSeq,
+                label,
+                source: 'plasmid_summary',
+                jobId,
+                status: summaryResp.data?.summary?.status || 'completed',
+            };
+        }
+        summaryMissing = true;
+    } catch (err) {
+        if (signal?.aborted) throw err;
+        if (isAxiosError(err)) {
+            if (err.code === 'ERR_CANCELED') throw err;
+            const status = err.response?.status;
+            if (!status) {
+                throw new Error('Network error while loading NGS consensus summary. Check connectivity and retry.');
+            }
+            if (status === 401 || status === 403) {
+                throw new Error(`Not authorized to load NGS run ${jobId} (HTTP ${status}).`);
+            }
+            if (status >= 500) {
+                throw new Error(`Server error while loading NGS consensus summary (HTTP ${status}).`);
+            }
+            summaryMissing = status === 404;
+            if (!summaryMissing) {
+                throw new Error(err.message || `Failed to load NGS summary (HTTP ${status}).`);
+            }
+        } else {
+            throw err;
+        }
+    }
+
+    const artifactsResp = await api.get<{
+        artifacts?: Array<{ kind?: string; relative_path?: string; state?: string; url?: string | null }>;
+    }>(`/api/jobs/${encodeURIComponent(jobId)}/ngs-artifacts`, { signal });
+    const consensusArt = (artifactsResp.data?.artifacts ?? []).find(
+        (a) => a.state === 'present' && a.url && (
+            a.kind === 'consensus'
+            || (a.relative_path ?? '').endsWith('.final.fasta')
+            || (a.relative_path ?? '').endsWith('fastq_consensus.fasta')
+        ),
+    );
+    if (!consensusArt?.url) {
+        throw new Error('Selected NGS run has no published consensus FASTA artifact.');
+    }
+    const fastaResp = await api.get<string>(consensusArt.url, { responseType: 'text', signal });
+    const sequence = typeof fastaResp.data === 'string' ? fastaResp.data : String(fastaResp.data ?? '');
+    if (!sequence.trim()) {
+        throw new Error('Selected NGS run consensus FASTA artifact is empty.');
+    }
+    return {
+        sequence,
+        label: `NGS consensus (${jobId})`,
+        source: 'artifact_fasta',
+        jobId,
+        status: 'completed',
+    };
+};

@@ -9,6 +9,7 @@ import { isAxiosError } from 'axios';
 import type {
     NucleotideSequenceResponse,
     NucleotideSequenceListItem,
+    StaleSequenceConflict,
 } from '../types';
 import {
     fetchNucleotideSequences,
@@ -18,8 +19,39 @@ import {
     deleteNucleotideSequence,
     type FetchNucleotideSequencesParams,
     type NucleotideSequenceCreate,
+    type NucleotideSequenceUpdate,
 } from '../../../lib/api';
 import { createLatestAsyncResourceController } from '../../../lib/latestAsyncResource';
+
+export type { StaleSequenceConflict };
+
+export type UpdateSequenceCheckedResult =
+    | { ok: true; record: NucleotideSequenceResponse }
+    | { ok: false; conflict?: StaleSequenceConflict; error: string };
+
+function parseStaleSequenceConflict(
+    err: unknown,
+    sequenceId: string,
+    workspaceId: string,
+    data: NucleotideSequenceUpdate,
+): StaleSequenceConflict | null {
+    if (!isAxiosError(err) || err.response?.status !== 409) return null;
+    const detail = err.response?.data?.detail;
+    if (!detail || typeof detail !== 'object' || detail.code !== 'stale_sequence_revision') return null;
+    return {
+        workspaceId,
+        sequenceId,
+        message: typeof detail.message === 'string' && detail.message
+            ? detail.message
+            : 'This construct was modified elsewhere since you loaded it.',
+        expectedVersion: typeof detail.expected_version === 'number' ? detail.expected_version : (data.expected_version ?? null),
+        expectedRevisionId: typeof detail.expected_revision_id === 'string' ? detail.expected_revision_id : (data.expected_revision_id ?? null),
+        currentVersion: typeof detail.current_version === 'number' ? detail.current_version : 0,
+        currentRevisionId: typeof detail.current_revision_id === 'string' ? detail.current_revision_id : null,
+        currentName: typeof detail.current_name === 'string' ? detail.current_name : null,
+        currentUpdatedAt: typeof detail.current_updated_at === 'string' ? detail.current_updated_at : null,
+    };
+}
 
 // ═══════════════════════════════════════════════════════════════════════════════
 // SEQUENCE CRUD
@@ -36,7 +68,12 @@ export function useSequenceOperations() {
 
     const getErrorMessage = (value: unknown): string => {
         if (isAxiosError(value)) {
-            return value.response?.data?.detail || value.message;
+            const detail = value.response?.data?.detail;
+            if (typeof detail === 'string' && detail) return detail;
+            if (detail && typeof detail === 'object' && typeof detail.message === 'string' && detail.message) {
+                return detail.message;
+            }
+            return value.message;
         }
         if (value instanceof Error) {
             return value.message;
@@ -106,23 +143,35 @@ export function useSequenceOperations() {
         }
     }, []);
 
-    // Update sequence
-    const updateSequence = useCallback(async (
+    // Update sequence (structured result with stale-revision 409 conflict detection)
+    const updateSequenceChecked = useCallback(async (
         id: string,
-        data: Partial<NucleotideSequenceCreate>
-    ): Promise<NucleotideSequenceResponse | null> => {
+        data: NucleotideSequenceUpdate,
+        workspaceId = '',
+    ): Promise<UpdateSequenceCheckedResult> => {
         setLoading(true);
         setError(null);
         try {
             const res = await updateNucleotideSequence(id, data);
-            return res.data as NucleotideSequenceResponse;
+            return { ok: true, record: res.data as NucleotideSequenceResponse };
         } catch (e) {
-            setError(getErrorMessage(e));
-            return null;
+            const conflict = parseStaleSequenceConflict(e, id, workspaceId, data);
+            const message = conflict ? conflict.message : getErrorMessage(e);
+            setError(message);
+            return conflict ? { ok: false, conflict, error: message } : { ok: false, error: message };
         } finally {
             setLoading(false);
         }
     }, []);
+
+    // Update sequence
+    const updateSequence = useCallback(async (
+        id: string,
+        data: NucleotideSequenceUpdate
+    ): Promise<NucleotideSequenceResponse | null> => {
+        const result = await updateSequenceChecked(id, data);
+        return result.ok ? result.record : null;
+    }, [updateSequenceChecked]);
 
     // Delete sequence
     const deleteSequence = useCallback(async (id: string): Promise<boolean> => {
@@ -147,6 +196,7 @@ export function useSequenceOperations() {
         invalidateGetSequence,
         createSequence,
         updateSequence,
+        updateSequenceChecked,
         deleteSequence
     };
 }
