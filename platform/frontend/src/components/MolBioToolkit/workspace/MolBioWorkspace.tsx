@@ -132,6 +132,19 @@ function MolBioWorkspaceInner() {
         tabs.setActivePanel(preferred ?? 'primers');
     }, [tabDraft.primerSubTab, tabs]);
 
+    const handleSdmDraftChange = useCallback(
+        (sdmDraft: Parameters<typeof studioSession.updateDraft>[1]['sdmDraft']) => {
+            studioSession.updateDraft(tabs.activeWorkspaceId, { sdmDraft });
+        },
+        [studioSession.updateDraft, tabs.activeWorkspaceId],
+    );
+    const handleAlignDraftChange = useCallback(
+        (alignDraft: Parameters<typeof studioSession.updateDraft>[1]['alignDraft']) => {
+            studioSession.updateDraft(tabs.activeWorkspaceId, { alignDraft });
+        },
+        [studioSession.updateDraft, tabs.activeWorkspaceId],
+    );
+
     const handleSelectPrimerStudioTab = useCallback((tabId: string) => {
         if (tabId === 'primers' || tabId === 'pcr' || tabId === 'sdm') {
             studioSession.updateDraft(tabs.activeWorkspaceId, { primerSubTab: tabId });
@@ -753,7 +766,7 @@ function MolBioWorkspaceInner() {
                         onHighlight={tabs.setHighlightedRegions}
                         onLoadProduct={shelf.handleLoadAssemblyProduct}
                         initialDraft={tabDraft.sdmDraft ?? null}
-                        onDraftChange={(sdmDraft) => studioSession.updateDraft(tabs.activeWorkspaceId, { sdmDraft })}
+                        onDraftChange={handleSdmDraftChange}
                     />
                 )}
             </PopOutStudioModal>
@@ -814,7 +827,7 @@ function MolBioWorkspaceInner() {
                     savedAlignmentRecord={savedAlignmentRecord}
                     onClearSavedAlignmentRecord={clearSavedAlignmentRecord}
                     initialDraft={tabDraft.alignDraft ?? null}
-                    onDraftChange={(alignDraft) => studioSession.updateDraft(tabs.activeWorkspaceId, { alignDraft })}
+                    onDraftChange={handleAlignDraftChange}
                 />
             </PopOutStudioModal>
 

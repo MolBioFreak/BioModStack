@@ -68,14 +68,12 @@ export function StudioSessionProvider({ children }: { children: ReactNode }) {
     );
 }
 
+const NOOP_STUDIO_SESSION: StudioSessionContextValue = {
+    getDraft: () => EMPTY_DRAFT,
+    updateDraft: () => undefined,
+    clearDraft: () => undefined,
+};
+
 export function useStudioSession(): StudioSessionContextValue {
-    const ctx = useContext(StudioSessionContext);
-    if (!ctx) {
-        return {
-            getDraft: () => EMPTY_DRAFT,
-            updateDraft: () => undefined,
-            clearDraft: () => undefined,
-        };
-    }
-    return ctx;
+    return useContext(StudioSessionContext) ?? NOOP_STUDIO_SESSION;
 }

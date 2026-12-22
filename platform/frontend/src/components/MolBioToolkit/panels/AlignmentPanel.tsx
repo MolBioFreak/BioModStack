@@ -348,9 +348,11 @@ export function AlignmentPanel({
         setSaveError(null);
     }, [owner.token]);
 
+    const onDraftChangeRef = useRef(onDraftChange);
+    onDraftChangeRef.current = onDraftChange;
     useEffect(() => {
-        if (!onDraftChange) return;
-        onDraftChange({
+        if (!onDraftChangeRef.current) return;
+        onDraftChangeRef.current({
             referenceScope,
             mode,
             strand,
@@ -367,7 +369,6 @@ export function AlignmentPanel({
         comparisonTargetId,
         mode,
         ngsLoadNotice,
-        onDraftChange,
         queryName,
         queryRaw,
         referenceScope,

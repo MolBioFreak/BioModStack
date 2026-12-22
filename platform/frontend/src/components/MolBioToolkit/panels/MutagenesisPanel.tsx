@@ -139,9 +139,11 @@ export function MutagenesisPanel({
         setEnd1Based(end1);
     }, [selection]);
 
-    // Persist draft into StudioSessionContext on changes
+    // Persist draft into StudioSessionContext on changes (ref avoids parent callback identity loops)
+    const onDraftChangeRef = useRef(onDraftChange);
+    onDraftChangeRef.current = onDraftChange;
     useEffect(() => {
-        onDraftChange?.({
+        onDraftChangeRef.current?.({
             strategy,
             hostOrganism,
             targetTmC,
@@ -151,7 +153,7 @@ export function MutagenesisPanel({
             savePrimers,
             designResult,
         });
-    }, [description, designResult, edits, hostOrganism, mutantName, onDraftChange, savePrimers, strategy, targetTmC]);
+    }, [description, designResult, edits, hostOrganism, mutantName, savePrimers, strategy, targetTmC]);
 
     // Highlight queued edits on canvas
     useEffect(() => {
@@ -724,7 +726,9 @@ export function MutagenesisPanel({
                 <div className="space-y-4">
                     {!designResult ? (
                         <div className="flex h-full min-h-[240px] items-center justify-center rounded-xl border border-dashed border-slate-700 bg-slate-900/30 p-6 text-center text-xs text-slate-400">
-                            Queue one or more mutations and click <strong>Design Mutagenesis Primers</strong> to compute Q5 or QuikChange primers, REBASE restriction diffs, and bench protocols.
+                            <p className="max-w-md leading-relaxed">
+                                Queue one or more mutations and click <strong className="text-slate-200">Design Mutagenesis Primers</strong> to compute Q5 or QuikChange primers, REBASE restriction diffs, and bench protocols.
+                            </p>
                         </div>
                     ) : (
                         <>

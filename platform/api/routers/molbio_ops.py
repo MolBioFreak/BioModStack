@@ -21,6 +21,7 @@ from services.assembly.ligation_schemas import (
 )
 from services.assembly.pydna_gibson import design_gibson
 from services.molbio_ops import apply_mutations, clean_sequence, pcr_product, reverse_complement
+from services.sequence_alignment import align_sequences
 from services.molbio_persistence import (
     canonical_request_fingerprint,
     create_operation,
@@ -279,4 +280,5 @@ register_facade_defaults({
     "_project_job_ngs_workup": _project_job_ngs_workup,
     "_build_plannotate_command": _build_plannotate_command,
     "_plannotate_error_means_no_features": _plannotate_error_means_no_features,
+    "align_sequences": align_sequences,
 })

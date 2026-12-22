@@ -165,7 +165,7 @@ async def align_molecular_sequences(request: SequenceAlignmentRequest):
     """Align two nucleotide sequences and return rendered alignment plus variant events."""
     try:
         result = await run_in_threadpool(
-            align_sequences,
+            ops_attr("align_sequences", align_sequences),
             request.reference_sequence,
             request.query_sequence,
             AlignmentSettings(
@@ -273,7 +273,7 @@ async def save_molecular_alignment(
     await session.rollback()
     try:
         result = await run_in_threadpool(
-            align_sequences,
+            ops_attr("align_sequences", align_sequences),
             aligned_reference_sequence,
             query_sequence,
             AlignmentSettings(**request.settings.model_dump()),
