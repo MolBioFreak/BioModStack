@@ -25,10 +25,59 @@ import {
     shouldComputeRestrictionPositions,
     smoothSeries,
     windowAmbiguityFromPrefix,
-    windowGcFromPrefix,
     type BasePrefixSums,
     type SequenceSmoothingMethod,
 } from './utils/gcTrackPolicy';
+import { IUPAC_GC_WEIGHTS } from './utils/nucleotides';
+
+interface IupacGcPrefixSums {
+    weightedGc: Float64Array;
+    validCount: Int32Array;
+}
+
+function buildIupacGcPrefixSums(normalizedSequence: string): IupacGcPrefixSums {
+    const n = normalizedSequence.length;
+    const weightedGc = new Float64Array(n + 1);
+    const validCount = new Int32Array(n + 1);
+    for (let i = 0; i < n; i += 1) {
+        const weight = IUPAC_GC_WEIGHTS[normalizedSequence[i]];
+        if (weight !== undefined) {
+            weightedGc[i + 1] = weightedGc[i] + weight;
+            validCount[i + 1] = validCount[i] + 1;
+        } else {
+            weightedGc[i + 1] = weightedGc[i];
+            validCount[i + 1] = validCount[i];
+        }
+    }
+    return { weightedGc, validCount };
+}
+
+function windowIupacGcFromPrefix(sums: IupacGcPrefixSums, start: number, end: number): number {
+    const count = sums.validCount[end] - sums.validCount[start];
+    if (count <= 0) return 0;
+    return ((sums.weightedGc[end] - sums.weightedGc[start]) / count) * 100;
+}
+
+function breakDisjointScatterSeries(
+    points: AnalyticsPoint[],
+    values: number[],
+    customdata?: number[][],
+): { x: Array<number | null>; y: Array<number | null>; customdata?: Array<Array<number | null>> } {
+    const x: Array<number | null> = [];
+    const y: Array<number | null> = [];
+    const outCustom: Array<Array<number | null>> = [];
+    for (let i = 0; i < points.length; i += 1) {
+        if (i > 0 && points[i].position < points[i - 1].position) {
+            x.push(null);
+            y.push(null);
+            if (customdata) outCustom.push([]);
+        }
+        x.push(points[i].position);
+        y.push(values[i]);
+        if (customdata) outCustom.push(customdata[i]);
+    }
+    return customdata ? { x, y, customdata: outCustom } : { x, y };
+}
 
 type MetricId = 'gc' | 'restriction_density' | 'ambiguity_density' | 'homopolymer_burden';
 type TrackScope = 'sequence' | 'selection';
@@ -183,6 +232,7 @@ function computeMetricValue(
     metric: MetricId,
     sequence: string,
     prefixSums: BasePrefixSums,
+    iupacGcSums: IupacGcPrefixSums,
     start: number,
     end: number,
     restrictionPositions: number[],
@@ -191,7 +241,7 @@ function computeMetricValue(
 
     switch (metric) {
         case 'gc':
-            return windowGcFromPrefix(prefixSums, start, end);
+            return windowIupacGcFromPrefix(iupacGcSums, start, end);
         case 'ambiguity_density':
             return windowAmbiguityFromPrefix(prefixSums, start, end);
         case 'homopolymer_burden':
@@ -226,7 +276,8 @@ function computeSelectionMetricValue(
         .map((range) => sequence.slice(range.start, range.end))
         .join('');
     const selectedSums = buildBasePrefixSums(selectedSequence);
-    return computeMetricValue(metric, selectedSequence, selectedSums, 0, selectedSequence.length, []);
+    const selectedIupacSums = buildIupacGcPrefixSums(selectedSequence);
+    return computeMetricValue(metric, selectedSequence, selectedSums, selectedIupacSums, 0, selectedSequence.length, []);
 }
 
 function formatMetricValue(metric: MetricDefinition, value: number): string {
@@ -301,6 +352,7 @@ export function GCContentTrack({
         [reverseCoordinates, sequence, sequenceType],
     );
     const prefixSums = useMemo(() => buildBasePrefixSums(normalizedSequence), [normalizedSequence]);
+    const iupacGcSums = useMemo(() => buildIupacGcPrefixSums(normalizedSequence), [normalizedSequence]);
 
     const plotSelection = useMemo(
         () => selectionForPlotDisplay(
@@ -363,9 +415,9 @@ export function GCContentTrack({
             start,
             end,
             position: start + Math.floor((end - start) / 2),
-            value: computeMetricValue(metricId, normalizedSequence, prefixSums, start, end, restrictionPositions),
+            value: computeMetricValue(metricId, normalizedSequence, prefixSums, iupacGcSums, start, end, restrictionPositions),
         }));
-    }, [activeRanges, effectiveStepSize, effectiveWindowSize, metricId, normalizedSequence, prefixSums, restrictionPositions]);
+    }, [activeRanges, effectiveStepSize, effectiveWindowSize, iupacGcSums, metricId, normalizedSequence, prefixSums, restrictionPositions]);
 
     const rawValues = useMemo(() => analyticsData.map((point) => point.value), [analyticsData]);
     const smoothingClamp = useMemo<readonly [number, number] | undefined>(
@@ -380,8 +432,8 @@ export function GCContentTrack({
     const activeValues = isSmoothed ? smoothedResult.values : rawValues;
 
     const wholeSequenceGc = useMemo(
-        () => windowGcFromPrefix(prefixSums, 0, normalizedSequence.length),
-        [normalizedSequence.length, prefixSums],
+        () => windowIupacGcFromPrefix(iupacGcSums, 0, normalizedSequence.length),
+        [iupacGcSums, normalizedSequence.length],
     );
     const ambiguousCount = prefixSums.ambiguous[normalizedSequence.length] ?? 0;
 
@@ -390,11 +442,11 @@ export function GCContentTrack({
             return { mean: 0, minimum: 0, maximum: 0 };
         }
         return {
-            mean: computeMetricValue(metricId, normalizedSequence, prefixSums, 0, normalizedSequence.length, restrictionPositions),
+            mean: computeMetricValue(metricId, normalizedSequence, prefixSums, iupacGcSums, 0, normalizedSequence.length, restrictionPositions),
             minimum: Math.min(...rawValues),
             maximum: Math.max(...rawValues),
         };
-    }, [analyticsData.length, metricId, normalizedSequence, prefixSums, rawValues, restrictionPositions]);
+    }, [analyticsData.length, iupacGcSums, metricId, normalizedSequence, prefixSums, rawValues, restrictionPositions]);
 
     const selectionStats = useMemo(() => {
         if (!selectionSnapshot) return null;
@@ -462,12 +514,18 @@ export function GCContentTrack({
                     showlegend: false,
                 }];
             }
+            const brokenRaw = breakDisjointScatterSeries(
+                analyticsData,
+                rawValues,
+                analyticsData.map((point) => [point.start + 1, point.end]),
+            );
             return [{
-                x,
-                y: rawValues,
-                customdata: analyticsData.map((point) => [point.start + 1, point.end]),
+                x: brokenRaw.x,
+                y: brokenRaw.y,
+                customdata: brokenRaw.customdata,
                 type: 'scatter',
                 mode: 'lines',
+                connectgaps: false,
                 fill: 'tozeroy',
                 line: { width: 1.5, color: colors.accentPrimary },
                 hovertemplate: `<b>${metric.label}</b><br>Bases %{customdata[0]:,.0f}–%{customdata[1]:,.0f}<br>%{y:.${metric.decimals}f}${metric.suffix}<extra></extra>`,
@@ -475,6 +533,7 @@ export function GCContentTrack({
             }];
         }
 
+        const brokenRawForSmooth = breakDisjointScatterSeries(analyticsData, rawValues);
         const rawTrace: Data = useBars
             ? {
                 x,
@@ -488,22 +547,29 @@ export function GCContentTrack({
                 showlegend: false,
             }
             : {
-                x,
-                y: rawValues,
+                x: brokenRawForSmooth.x,
+                y: brokenRawForSmooth.y,
                 type: 'scatter',
                 mode: 'lines',
+                connectgaps: false,
                 name: 'Measured window',
                 line: { width: 1, color: colors.accentPrimary },
                 opacity: 0.3,
                 hoverinfo: 'skip',
                 showlegend: false,
             };
+        const brokenSmooth = breakDisjointScatterSeries(
+            analyticsData,
+            activeValues,
+            analyticsData.map((point, index) => [point.start + 1, point.end, rawValues[index]]),
+        );
         const smoothTrace: Data = {
-            x,
-            y: activeValues,
-            customdata: analyticsData.map((point, index) => [point.start + 1, point.end, rawValues[index]]),
+            x: brokenSmooth.x,
+            y: brokenSmooth.y,
+            customdata: brokenSmooth.customdata,
             type: 'scatter',
             mode: 'lines',
+            connectgaps: false,
             name: `${smoothingOption.shortLabel} (${smoothedResult.effectiveSpan}-win)`,
             line: { width: 2.2, color: colors.accentPrimary },
             hovertemplate: `<b>${metric.label}</b> (${smoothingOption.shortLabel}, ${smoothedResult.effectiveSpan}-win)<br>Bases %{customdata[0]:,.0f}–%{customdata[1]:,.0f}<br>Smoothed: %{y:.${metric.decimals}f}${metric.suffix}<br>Measured: %{customdata[2]:.${metric.decimals}f}${metric.suffix}<extra></extra>`,

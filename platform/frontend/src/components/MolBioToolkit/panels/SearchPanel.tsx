@@ -65,7 +65,7 @@ const MOTIF_CATEGORIES = [
         name: 'Regulatory',
         motifs: [
             { name: 'CpG', pattern: 'CG', description: 'CpG dinucleotide (methylation site)' },
-            { name: 'E-box', pattern: 'CANNTG', description: 'Enhancer box (bHLH binding)', isRegex: true },
+            { name: 'E-box', pattern: 'CA[ACGT]{2}TG', description: 'Enhancer box (bHLH binding)', isRegex: true },
             { name: 'AP-1', pattern: 'TGA[CG]TCA', description: 'AP-1 binding site', isRegex: true },
             { name: 'NF-κB', pattern: 'GGG[AG][AT]T[TC]CC', description: 'NF-κB consensus', isRegex: true },
             { name: 'Oct-1', pattern: 'ATGCAAAT', description: 'Octamer motif' },
@@ -123,6 +123,15 @@ export function SearchPanel({
     const [orfs, setOrfs] = useState<ORF[]>([]);
     const [selectedOrf, setSelectedOrf] = useState<number | null>(null);
     const sequenceType = sequenceData.sequenceType === 'rna' ? 'rna' : 'dna';
+
+    useEffect(() => {
+        setOrfs([]);
+        setSelectedOrf(null);
+    }, [sequenceData.circular, sequenceData.sequence]);
+
+    useEffect(() => () => {
+        onHighlight([]);
+    }, [onHighlight]);
 
     const buildSearchHighlights = useCallback((results: SearchResult[], selectedIndex: number | null): HighlightedRegion[] => {
         return results.flatMap((result, index) => {

@@ -307,7 +307,14 @@ export function applyDeleteEdit<T extends SequenceEditData>(
     start: number,
     end: number,
 ): T {
-    const range = normalizeRange(start, end, sequenceData.sequence.length);
+    const n = sequenceData.sequence.length;
+    const safeStart = clamp(start, 0, n);
+    const safeEnd = clamp(end, 0, n);
+    if (sequenceData.circular && safeStart > safeEnd) {
+        const afterTail = safeStart < n ? applyDeleteEdit(sequenceData, safeStart, n) : sequenceData;
+        return safeEnd > 0 ? applyDeleteEdit(afterTail, 0, safeEnd) : afterTail;
+    }
+    const range = normalizeRange(start, end, n);
     if (range.start === range.end) return sequenceData;
     const nextSequence = sequenceData.sequence.slice(0, range.start) + sequenceData.sequence.slice(range.end);
 
@@ -333,7 +340,16 @@ export function applyReplaceEdit<T extends SequenceEditData>(
     end: number,
     replacementSequence: string,
 ): T {
-    const range = normalizeRange(start, end, sequenceData.sequence.length);
+    const n = sequenceData.sequence.length;
+    const safeStart = clamp(start, 0, n);
+    const safeEnd = clamp(end, 0, n);
+    if (sequenceData.circular && safeStart > safeEnd) {
+        const currentWrapped = sequenceData.sequence.slice(safeStart) + sequenceData.sequence.slice(0, safeEnd);
+        if (currentWrapped === replacementSequence) return sequenceData;
+        const deleted = applyDeleteEdit(sequenceData, safeStart, safeEnd);
+        return applyInsertEdit(deleted, 0, replacementSequence);
+    }
+    const range = normalizeRange(start, end, n);
     if (sequenceData.sequence.slice(range.start, range.end) === replacementSequence) return sequenceData;
     const deleted = applyDeleteEdit(sequenceData, range.start, range.end);
     return applyInsertEdit(deleted, range.start, replacementSequence);
@@ -345,7 +361,34 @@ export function applyTransformEdit<T extends SequenceEditData>(
     end: number,
     operation: TransformOperation,
 ): T {
-    const range = normalizeRange(start, end, sequenceData.sequence.length);
+    const n = sequenceData.sequence.length;
+    const safeStart = clamp(start, 0, n);
+    const safeEnd = clamp(end, 0, n);
+    if (sequenceData.circular && safeStart > safeEnd) {
+        const tailLen = n - safeStart;
+        const selectedSequence = sequenceData.sequence.slice(safeStart) + sequenceData.sequence.slice(0, safeEnd);
+        const transformedSegment = transformSelectedSegment(selectedSequence, operation, sequenceData.sequenceType);
+        const nextTail = transformedSegment.slice(0, tailLen);
+        const nextHead = transformedSegment.slice(tailLen);
+        const nextSequence = nextHead + sequenceData.sequence.slice(safeEnd, safeStart) + nextTail;
+        const nextPrimers = (sequenceData.primers || []).map((primer) => {
+            if (primer.binding_status === 'needs_review') return primer;
+            const sites = primerSites(primer, n, true);
+            const overlapsWrapped = sites.some((site) => site.end > safeStart || site.start < safeEnd);
+            if (!overlapsWrapped) return primer;
+            return invalidatePrimerBinding(
+                primer,
+                'A circular origin-spanning transformation changed this binding site. Review or re-add the primer.',
+            );
+        });
+        return withUpdatedSequenceData(
+            sequenceData,
+            nextSequence,
+            sequenceData.features,
+            nextPrimers,
+        );
+    }
+    const range = normalizeRange(start, end, n);
     if (range.end <= range.start) {
         return sequenceData;
     }

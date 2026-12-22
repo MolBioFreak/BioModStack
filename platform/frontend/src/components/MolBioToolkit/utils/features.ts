@@ -18,6 +18,27 @@ type Feature = FeatureRecord;
 type Segment = { start: number; end: number };
 type TransformOperation = 'reverse' | 'complement' | 'reverse_complement';
 
+export function normalizeLegacyWrappedFeature<T extends FeatureRecord>(feature: T, sequenceLength: number): T {
+    if ((feature.segments && feature.segments.length > 0) || feature.start <= feature.end || sequenceLength <= 0) {
+        return feature;
+    }
+    const raw: Segment[] = [];
+    if (feature.start < sequenceLength) raw.push({ start: feature.start, end: sequenceLength });
+    if (feature.end > 0) raw.push({ start: 0, end: Math.min(feature.end, sequenceLength) });
+    if (raw.length === 0) return feature;
+    const segments = feature.strand === -1 ? [...raw].reverse() : raw;
+    const bounds = {
+        start: Math.min(...segments.map((segment) => segment.start)),
+        end: Math.max(...segments.map((segment) => segment.end)),
+    };
+    return {
+        ...feature,
+        start: bounds.start,
+        end: bounds.end,
+        segments,
+    };
+}
+
 export function featureSegments(feature: Feature): Array<{ start: number; end: number }> {
     if (feature.segments && feature.segments.length > 0) {
         return feature.segments
@@ -198,7 +219,7 @@ export function transformFeatureForSelection(
     const nextFeature = withFeatureSegments(feature, nextSegments) || feature;
     return {
         ...nextFeature,
-        strand: flipStrand(feature.strand),
+        strand: operation === 'reverse_complement' ? flipStrand(feature.strand) : feature.strand,
     };
 }
 
