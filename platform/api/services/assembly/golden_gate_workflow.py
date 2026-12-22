@@ -137,11 +137,12 @@ def _assemble(request: AssembleTask, resolver):
             payload = reverse_complement(payload)
         enzyme = resolve_golden_gate_enzyme(enzyme_id=core.enzyme.enzyme_id, catalog_id=core.enzyme.catalog_id,
             expected_catalog_sha256=core.enzyme.catalog_sha256)
+        geom = preparation_geometry(enzyme)
         native = PrimerDesignRequest(**selection.settings.model_dump(), sequence=payload, sequence_type='dna', is_circular=False,
             target_start=selection.settings.primer_max_length - 4,
             target_end=len(payload) - selection.settings.primer_max_length + 4,
-            overhang_forward=prep.left.clamp + enzyme.site + prep.left.spacer + prep.left.fusion,
-            overhang_reverse=prep.right.clamp + enzyme.site + prep.right.spacer + reverse_complement(prep.right.fusion),
+            overhang_forward=prep.left.clamp + geom.site + prep.left.spacer + prep.left.fusion,
+            overhang_reverse=prep.right.clamp + geom.site + prep.right.spacer + reverse_complement(prep.right.fusion),
             tm_settings=core.primer_settings)
         pairs = design_primer_pairs_for_request(native, part.name)
         eligible = [pair for pair in pairs.pairs if pair.product_start == 0 and pair.product_end == len(payload)]
@@ -187,6 +188,8 @@ def _split_core(request: SplitTask, material: Material, cuts: list[dict], width:
                 left, body_start = request.terminal_right_fusion, 0
             if i == len(starts) - 1:
                 right, body_end = sequence[-width:], n - width
+        if not circular and body_end <= body_start:
+            raise AssemblyError('Selected split leaves no payload between fusion windows')
         kwargs = dict(region=Region(start=body_start, end=body_end, wraps_origin=circular and body_start > body_end),
             left=Tail(clamp=request.preparation.clamp, spacer=request.preparation.spacer, fusion=left),
             right=Tail(clamp=request.preparation.clamp, spacer=request.preparation.spacer, fusion=right))

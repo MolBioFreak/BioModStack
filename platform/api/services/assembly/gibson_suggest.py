@@ -264,7 +264,14 @@ def _split_synthetic(frags: list[Frag], target: str, req: SuggestRequest, notes:
     for i in stretches:
         frag = frags[i]
         span = frag.end - frag.start
-        flanks = sum(1 for j in (i - 1, i + 1) if 0 <= j < len(frags) and frags[j].kind == "existing")
+        if len(frags) > 1:
+            neighbors = [
+                (i - 1) % len(frags) if req.target.circular else i - 1,
+                (i + 1) % len(frags) if req.target.circular else i + 1,
+            ]
+            flanks = sum(1 for j in neighbors if 0 <= j < len(frags) and frags[j].kind == "existing")
+        else:
+            flanks = 0
         if closed or len(frags) == 1:
             floor = 2
         else:
@@ -481,9 +488,27 @@ def suggest_gibson(req: SuggestRequest) -> SuggestResult:
             base = cover_target(target, [], circular=True, origin=(base.rotation + best.origin) % n, matcher=matcher)
     rotation = base.rotation
     rotated = target[rotation:] + target[:rotation] if req.target.circular else target
+    def _contiguous_runs(positions: list[int]) -> list[tuple[int, int]]:
+        ordered = sorted(set(positions))
+        if not ordered:
+            return []
+        runs: list[tuple[int, int]] = []
+        run_start = run_prev = ordered[0]
+        for pos in ordered[1:]:
+            if pos != run_prev + 1:
+                runs.append((run_start, run_prev + 1))
+                run_start = pos
+            run_prev = pos
+        runs.append((run_start, run_prev + 1))
+        return runs
+
     notes: list[str] = []
-    ranges = [(min((p - rotation) % n for p in span), max((p - rotation) % n for p in span) + 1)
-              for span in protected_spans if span]
+    ranges = [
+        run
+        for span in protected_spans
+        if span
+        for run in _contiguous_runs([(p - rotation) % n for p in span])
+    ]
     pieces = _snap_protected(base.pieces, ranges, notes)
     shift = [(c - rotation) % n for c in cuts]
     repeat_info: dict[str, Any] = {}

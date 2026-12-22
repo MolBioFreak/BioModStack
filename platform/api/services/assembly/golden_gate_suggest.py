@@ -147,11 +147,15 @@ def _windows(n: int, circular: bool, width: int, request: SuggestRequest, protec
             count = max(count, math.ceil(n / request.max_fragment_length))
         count = min(count, max(1, n // request.min_fragment_length))
     cuts = count if circular else count - 1
+    def _dist(a: int, b: int) -> int:
+        d = abs(a - b)
+        return min(d, n - d) if circular else d
+
     fixed = sorted(set(request.fixed_boundaries))
     cuts = max(cuts, len(fixed))
     ideal = [round(i * n / count) % n for i in (range(count) if circular else range(1, count))]
-    free = [p for p in ideal if not fixed or min(abs(p - f) for f in fixed) > width]
-    free = sorted(free, key=lambda p: -min([abs(p - f) for f in fixed] or [n]))[:cuts - len(fixed)]
+    free = [p for p in ideal if not fixed or min(_dist(p, f) for f in fixed) > width]
+    free = sorted(free, key=lambda p: -min([_dist(p, f) for f in fixed] or [n]))[:cuts - len(fixed)]
     half = max(width + 1, n // (count * 4))
     slots = sorted([(f, f + 1, f) for f in fixed] + [(max(1 if not circular else 0, p - half), min(n, p + half), None) for p in free])
     return ([CutWindow(start=a, end=b) for a, b, _ in slots], [f for _, _, f in slots])

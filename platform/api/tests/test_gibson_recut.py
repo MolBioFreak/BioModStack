@@ -166,7 +166,8 @@ def test_provenance_records_the_fragments_as_supplied() -> None:
     result = design(fragments, ("f1", 40))
     shas = {item["fragment_id"]: item["sequence_sha256"] for item in result.source_provenance}
     assert shas["f1"] == hashlib.sha256(fragments[0].sequence.encode()).hexdigest()
-    assert result.candidates[0].product.fragments[0].sequence == fragments[0].sequence
+    # Product fragments carry the post-recut oriented sequences so output_layout() and feature mapping succeed.
+    assert result.candidates[0].product.fragments[0].sequence == result.designed_fragments[0].sequence
 
 
 def test_a_marker_without_a_user_overlap_changes_nothing() -> None:

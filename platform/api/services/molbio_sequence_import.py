@@ -10,6 +10,7 @@ from io import StringIO
 from typing import Any, Literal, Mapping
 
 from Bio import SeqIO
+from Bio.SeqUtils import gc_fraction
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, StrictInt, field_validator, model_validator
 from sqlalchemy import func, select
 from starlette.concurrency import run_in_threadpool
@@ -55,11 +56,15 @@ class ImportFeatureSegment(BaseModel):
 
     start: StrictInt = Field(ge=0)
     end: StrictInt = Field(ge=1)
+    strand: StrictInt | None = Field(default=None, ge=-1, le=1)
+    wraps_origin: bool = False
 
     @model_validator(mode="after")
     def require_forward_interval(self) -> "ImportFeatureSegment":
-        if self.end <= self.start:
+        if not self.wraps_origin and self.end <= self.start:
             raise ValueError("feature segment end must be greater than start")
+        if self.wraps_origin and self.end > self.start:
+            raise ValueError("origin-wrapping feature segment requires end <= start")
         return self
 
 
@@ -290,17 +295,38 @@ def _canonicalize_feature(
     feature = dict(raw_feature)
     segments_value = feature.get("segments")
     if segments_value:
-        segments = [
-            {"start": int(segment["start"]), "end": int(segment["end"])}
-            for segment in segments_value
-        ]
+        segments: list[dict[str, Any]] = []
+        for segment in segments_value:
+            seg: dict[str, Any] = {"start": int(segment["start"]), "end": int(segment["end"])}
+            if segment.get("wraps_origin"):
+                seg["wraps_origin"] = True
+            if segment.get("strand") is not None:
+                part_strand = segment["strand"]
+                if part_strand not in {-1, 0, 1}:
+                    raise ValueError("feature segment strand must be -1, 0, or 1")
+                seg["strand"] = -1 if part_strand == -1 else 1
+            segments.append(seg)
     else:
         if feature.get("start") is None or feature.get("end") is None:
             raise ValueError("feature requires segments or start and end")
-        segments = [{"start": int(feature["start"]), "end": int(feature["end"])}]
+        seg = {"start": int(feature["start"]), "end": int(feature["end"])}
+        if feature.get("wraps_origin"):
+            seg["wraps_origin"] = True
+        segments = [seg]
 
     for segment in segments:
-        if (
+        if segment.get("wraps_origin"):
+            if (
+                segment["start"] < 0
+                or segment["start"] >= sequence_length
+                or segment["end"] <= 0
+                or segment["end"] > segment["start"]
+                or segment["end"] > sequence_length
+            ):
+                raise ValueError(
+                    f"origin-wrapping feature segment {segment['start']}-{segment['end']} exceeds sequence bounds"
+                )
+        elif (
             segment["start"] < 0
             or segment["end"] <= segment["start"]
             or segment["end"] > sequence_length
@@ -313,15 +339,24 @@ def _canonicalize_feature(
     if strand not in {-1, 0, 1, None}:
         raise ValueError("feature strand must be -1, 0, 1, or null")
     normalized_strand = -1 if strand == -1 else 1
+    has_wraps_origin = any(segment.get("wraps_origin") for segment in segments)
+    if len(segments) == 1 and segments[0].get("wraps_origin"):
+        feat_start = segments[0]["start"]
+        feat_end = segments[0]["end"]
+    else:
+        feat_start = min(segment["start"] for segment in segments)
+        feat_end = max(segment["end"] for segment in segments)
     result: dict[str, Any] = {
         "id": str(feature.get("id") or feature_id),
         "name": str(feature.get("name") or feature.get("type") or "misc_feature"),
         "type": str(feature.get("type") or "misc_feature"),
-        "start": min(segment["start"] for segment in segments),
-        "end": max(segment["end"] for segment in segments),
+        "start": feat_start,
+        "end": feat_end,
         "strand": normalized_strand,
         "segments": segments,
     }
+    if has_wraps_origin:
+        result["wraps_origin"] = True
     if strand in {0, None}:
         result["strand_original"] = strand
     for field in ("color", "description", "notes", "qualifiers", "provenance", "location"):
@@ -330,7 +365,13 @@ def _canonicalize_feature(
     return result
 
 
-def _features_from_seqrecord(record: Any, *, ordinal: int, sequence_length: int) -> list[dict[str, Any]]:
+def _features_from_seqrecord(
+    record: Any,
+    *,
+    ordinal: int,
+    sequence_length: int,
+    is_circular: bool = False,
+) -> list[dict[str, Any]]:
     features: list[dict[str, Any]] = []
     for index, source_feature in enumerate(getattr(record, "features", []) or [], start=1):
         if index > MAX_IMPORT_FEATURES_PER_RECORD:
@@ -347,13 +388,35 @@ def _features_from_seqrecord(record: Any, *, ordinal: int, sequence_length: int)
             )
         parts = list(getattr(location, "parts", None) or [location])
         try:
-            segments = [{"start": int(part.start), "end": int(part.end)} for part in parts]
+            raw_parts = [
+                (int(part.start), int(part.end), getattr(part, "strand", None))
+                for part in parts
+            ]
         except (TypeError, ValueError, AttributeError) as exc:
             raise SequenceImportInputError(
                 "GenBank feature location was not an integer interval",
                 record_ordinal=ordinal,
                 code="unsupported_feature",
             ) from exc
+        distinct_strands = {s for _, _, s in raw_parts if s in (-1, 1)}
+        mixed_strands = len(distinct_strands) > 1
+        loc_strand = getattr(location, "strand", None)
+        segments: list[dict[str, Any]] = []
+        wraps_origin = False
+        if is_circular and len(raw_parts) == 2 and not mixed_strands:
+            (p0_start, p0_end, _), (p1_start, p1_end, _) = raw_parts
+            if loc_strand != -1 and p0_end == sequence_length and p1_start == 0 and p1_end <= p0_start:
+                segments = [{"start": p0_start, "end": p1_end, "wraps_origin": True}]
+                wraps_origin = True
+            elif loc_strand == -1 and p0_start == 0 and p1_end == sequence_length and p0_end <= p1_start:
+                segments = [{"start": p1_start, "end": p0_end, "wraps_origin": True}]
+                wraps_origin = True
+        if not wraps_origin:
+            for p_start, p_end, p_strand in raw_parts:
+                seg: dict[str, Any] = {"start": p_start, "end": p_end}
+                if mixed_strands and p_strand in (-1, 1):
+                    seg["strand"] = int(p_strand)
+                segments.append(seg)
         qualifiers = {
             str(key): [str(value) for value in values]
             if isinstance(values, (list, tuple))
@@ -362,13 +425,13 @@ def _features_from_seqrecord(record: Any, *, ordinal: int, sequence_length: int)
         }
         label_values = qualifiers.get("label") or qualifiers.get("gene") or qualifiers.get("locus_tag")
         label = label_values[0] if label_values else str(getattr(source_feature, "type", "misc_feature"))
-        features.append(
-            _canonicalize_feature(
+        try:
+            canonical_feature = _canonicalize_feature(
                 {
                     "id": f"record-{ordinal}-feature-{index}",
                     "name": label,
                     "type": str(getattr(source_feature, "type", "misc_feature")),
-                    "strand": getattr(location, "strand", None),
+                    "strand": loc_strand,
                     "segments": segments,
                     "qualifiers": qualifiers,
                     "location": str(location),
@@ -376,7 +439,13 @@ def _features_from_seqrecord(record: Any, *, ordinal: int, sequence_length: int)
                 sequence_length=sequence_length,
                 feature_id=f"record-{ordinal}-feature-{index}",
             )
-        )
+        except ValueError as exc:
+            raise SequenceImportInputError(
+                _bounded_message(exc),
+                record_ordinal=ordinal,
+                code="invalid_feature",
+            ) from exc
+        features.append(canonical_feature)
     return features
 
 
@@ -428,6 +497,7 @@ def _seqrecord_to_parsed(record: Any, *, ordinal: int) -> _ParsedRecord:
             record_ordinal=ordinal,
             code="metadata_too_large",
         )
+    declared_topology = _declared_genbank_topology(annotations)
     return _ParsedRecord(
         record_ordinal=ordinal,
         source_name=source_name,
@@ -435,8 +505,13 @@ def _seqrecord_to_parsed(record: Any, *, ordinal: int) -> _ParsedRecord:
         description=description,
         sequence=sequence,
         topology="linear",
-        source_topology=_declared_genbank_topology(annotations),
-        features=_features_from_seqrecord(record, ordinal=ordinal, sequence_length=len(sequence)),
+        source_topology=declared_topology,
+        features=_features_from_seqrecord(
+            record,
+            ordinal=ordinal,
+            sequence_length=len(sequence),
+            is_circular=declared_topology == "circular",
+        ),
         accession=accession,
         organism=organism,
     )
@@ -751,7 +826,9 @@ def build_sequence_import_preview(
 
 
 def _gc_content(sequence: str) -> float:
-    return round((sequence.count("G") + sequence.count("C")) / len(sequence) * 100, 2)
+    if not sequence:
+        return 0.0
+    return round(gc_fraction(sequence, ambiguous="weighted") * 100, 2)
 
 
 def _require_idempotency_key(request: SequenceImportRequest, idempotency_key: str | None) -> str:
@@ -880,29 +957,66 @@ async def _commit_sequence_import_transaction(
         created_by=created_by,
     )
 
+    def _reuse_key(
+        *,
+        content_sha256: str,
+        name: str,
+        is_circular: bool,
+        features: list[dict[str, Any]] | None,
+    ) -> tuple[str, str, bool, str]:
+        return (
+            content_sha256,
+            name,
+            bool(is_circular),
+            _canonical_json(features or []),
+        )
+
     persisted_records: list[dict[str, Any]] = []
     output_edges: list[tuple[MolecularRevision, str, dict[str, Any]]] = []
-    # One digest lookup for the batch; hydrate only the earliest immutable match.
-    ranked = select(
-        MolecularRevision.id,
-        func.row_number().over(
-            partition_by=MolecularRevision.content_sha256,
-            order_by=(MolecularRevision.created_at.asc(), MolecularRevision.id.asc()),
-        ).label("rank"),
-    ).join(MolecularDocument, MolecularDocument.id == MolecularRevision.document_id).where(
-        MolecularRevision.content_sha256.in_(
-            {report["canonical_digest"] for report in preview["records"]}
-        ),
-        MolecularDocument.document_kind.in_(("dna", "rna", "inline_sequence_input")),
-        MolecularRevision.snapshot["sequence_type"].as_string() == "dna",
-    ).subquery()
-    matches = (await session.execute(
-        select(MolecularRevision).join(ranked, ranked.c.id == MolecularRevision.id)
-        .where(ranked.c.rank == 1)
-    )).scalars().all()
-    revisions_by_digest = {revision.content_sha256: revision for revision in matches}
+    # Astra Finding 1A: only reuse a revision when it is the current head of an
+    # existing sequence AND sequence + topology + normalized features + name match.
+    head_matches = (
+        await session.execute(
+            select(MolecularRevision)
+            .join(
+                MolecularDocument,
+                (MolecularDocument.id == MolecularRevision.document_id)
+                & (MolecularDocument.current_revision_id == MolecularRevision.id),
+            )
+            .join(
+                NucleotideSequence,
+                NucleotideSequence.id == MolecularDocument.id,
+            )
+            .where(
+                MolecularRevision.content_sha256.in_(
+                    {report["canonical_digest"] for report in preview["records"]}
+                ),
+                MolecularDocument.document_kind.in_(("dna", "rna", "inline_sequence_input")),
+                MolecularRevision.snapshot["sequence_type"].as_string() == "dna",
+            )
+            .order_by(MolecularRevision.created_at.asc(), MolecularRevision.id.asc())
+        )
+    ).scalars().all()
+    revisions_by_key: dict[tuple[str, str, bool, str], MolecularRevision] = {}
+    for revision in head_matches:
+        snap = revision.snapshot
+        if not isinstance(snap, dict):
+            continue
+        rkey = _reuse_key(
+            content_sha256=revision.content_sha256,
+            name=str(snap.get("name") or ""),
+            is_circular=bool(snap.get("is_circular")),
+            features=snap.get("features") if isinstance(snap.get("features"), list) else [],
+        )
+        revisions_by_key.setdefault(rkey, revision)
     for report in preview["records"]:
-        existing_revision = revisions_by_digest.get(report["canonical_digest"])
+        report_key = _reuse_key(
+            content_sha256=report["canonical_digest"],
+            name=report["name"],
+            is_circular=report["topology"] == "circular",
+            features=report["features"],
+        )
+        existing_revision = revisions_by_key.get(report_key)
         if existing_revision is not None:
             snapshot = existing_revision.snapshot
             sequence_bytes = snapshot.get("sequence")
@@ -984,7 +1098,7 @@ async def _commit_sequence_import_transaction(
             operation_id=operation.id,
             created_by=created_by,
         )
-        revisions_by_digest[revision.content_sha256] = revision
+        revisions_by_key[report_key] = revision
         output_edges.append(
             (
                 revision,

@@ -256,13 +256,28 @@ def _evaluate_primer_qc_canonical(
         binding_site_count = len(binding_positions)
         if intended_binding is not None:
             intended_start, intended_end, intended_strand = intended_binding
-            verified = any(
-                int(site["start"]) == intended_start
-                and (int(site["end"]) % len(template_sequence) if circular_template else int(site["end"]))
-                    == (intended_end % len(template_sequence) if circular_template else intended_end)
-                and int(site["strand"]) == intended_strand
-                for site in binding_positions
+            template_len = len(template_sequence)
+            target_length = (
+                (intended_end - intended_start) % template_len
+                if circular_template and intended_end < intended_start
+                else intended_end - intended_start
             )
+            verified = False
+            if target_length > 0:
+                for site in binding_positions:
+                    if int(site["strand"]) != intended_strand:
+                        continue
+                    if int(site["anneal_length"]) < target_length:
+                        continue
+                    if intended_strand == 1:
+                        site_anchor = int(site["end"]) % template_len if circular_template else int(site["end"])
+                        target_anchor = intended_end % template_len if circular_template else intended_end
+                    else:
+                        site_anchor = int(site["start"]) % template_len if circular_template else int(site["start"])
+                        target_anchor = intended_start % template_len if circular_template else intended_start
+                    if site_anchor == target_anchor:
+                        verified = True
+                        break
             if verified:
                 off_target_site_count = max(binding_site_count - 1, 0)
             else:

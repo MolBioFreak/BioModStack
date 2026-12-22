@@ -10,6 +10,20 @@ Reads one JSON request on stdin, writes one JSON result on stdout.
 import json
 import sys
 
+WORKER_MEMORY_LIMIT_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB virtual address space cap
+
+
+def _apply_memory_limit(max_bytes: int = WORKER_MEMORY_LIMIT_BYTES) -> None:
+    try:
+        import resource
+
+        soft, hard = resource.getrlimit(resource.RLIMIT_AS)
+        target_soft = max_bytes if hard == resource.RLIM_INFINITY or hard > max_bytes else hard
+        if soft == resource.RLIM_INFINITY or soft > target_soft:
+            resource.setrlimit(resource.RLIMIT_AS, (target_soft, hard))
+    except (ImportError, OSError, ValueError):
+        pass
+
 
 def _pairs(structure, first_len):
     structure = structure.replace("&", "")
@@ -24,6 +38,7 @@ def _pairs(structure, first_len):
 
 
 def main() -> None:
+    _apply_memory_limit()
     request = json.load(sys.stdin)
     import RNA
 
