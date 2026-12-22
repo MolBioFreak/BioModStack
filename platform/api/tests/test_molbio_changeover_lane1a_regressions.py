@@ -599,13 +599,13 @@ def test_sequence_import_genbank_origin_wrapping_and_mixed_strand_compound_locat
     assert feats["fwd_wrap"]["end"] == 10
     assert feats["fwd_wrap"]["wraps_origin"] is True
     assert feats["fwd_wrap"]["strand"] == 1
-    assert feats["fwd_wrap"]["segments"] == [{"start": 90, "end": 10, "wraps_origin": True}]
+    assert feats["fwd_wrap"]["segments"] == [{"start": 90, "end": 100}, {"start": 0, "end": 10}]
 
     assert feats["rev_wrap"]["start"] == 90
     assert feats["rev_wrap"]["end"] == 10
     assert feats["rev_wrap"]["wraps_origin"] is True
     assert feats["rev_wrap"]["strand"] == -1
-    assert feats["rev_wrap"]["segments"] == [{"start": 90, "end": 10, "wraps_origin": True}]
+    assert feats["rev_wrap"]["segments"] == [{"start": 0, "end": 10}, {"start": 90, "end": 100}]
 
     assert feats["mixed"]["segments"] == [
         {"start": 9, "end": 20, "strand": 1},

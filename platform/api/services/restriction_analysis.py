@@ -374,7 +374,9 @@ def _group_id(source_sha: str, topology: str, top: int, bottom: int, length: int
         "top_boundary": physical_top, "bottom_boundary": physical_bottom,
     }
     if topology == "circular":
-        identity["delta"] = bottom - top
+        delta = bottom - top
+        if abs(delta) * 2 >= length:
+            identity["delta"] = delta
     return "sha256:" + hashlib.sha256(rfc8785.dumps(identity)).hexdigest()
 
 

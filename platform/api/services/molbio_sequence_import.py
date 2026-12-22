@@ -339,10 +339,21 @@ def _canonicalize_feature(
     if strand not in {-1, 0, 1, None}:
         raise ValueError("feature strand must be -1, 0, 1, or null")
     normalized_strand = -1 if strand == -1 else 1
-    has_wraps_origin = any(segment.get("wraps_origin") for segment in segments)
+    has_wraps_origin = bool(feature.get("wraps_origin")) or any(
+        segment.get("wraps_origin") for segment in segments
+    )
     if len(segments) == 1 and segments[0].get("wraps_origin"):
         feat_start = segments[0]["start"]
         feat_end = segments[0]["end"]
+    elif (
+        has_wraps_origin
+        and feature.get("start") is not None
+        and feature.get("end") is not None
+        and 0 <= int(feature["start"]) < sequence_length
+        and 0 < int(feature["end"]) <= int(feature["start"])
+    ):
+        feat_start = int(feature["start"])
+        feat_end = int(feature["end"])
     else:
         feat_start = min(segment["start"] for segment in segments)
         feat_end = max(segment["end"] for segment in segments)
@@ -403,20 +414,21 @@ def _features_from_seqrecord(
         loc_strand = getattr(location, "strand", None)
         segments: list[dict[str, Any]] = []
         wraps_origin = False
+        wrap_start: int | None = None
+        wrap_end: int | None = None
         if is_circular and len(raw_parts) == 2 and not mixed_strands:
             (p0_start, p0_end, _), (p1_start, p1_end, _) = raw_parts
             if loc_strand != -1 and p0_end == sequence_length and p1_start == 0 and p1_end <= p0_start:
-                segments = [{"start": p0_start, "end": p1_end, "wraps_origin": True}]
                 wraps_origin = True
+                wrap_start, wrap_end = p0_start, p1_end
             elif loc_strand == -1 and p0_start == 0 and p1_end == sequence_length and p0_end <= p1_start:
-                segments = [{"start": p1_start, "end": p0_end, "wraps_origin": True}]
                 wraps_origin = True
-        if not wraps_origin:
-            for p_start, p_end, p_strand in raw_parts:
-                seg: dict[str, Any] = {"start": p_start, "end": p_end}
-                if mixed_strands and p_strand in (-1, 1):
-                    seg["strand"] = int(p_strand)
-                segments.append(seg)
+                wrap_start, wrap_end = p1_start, p0_end
+        for p_start, p_end, p_strand in raw_parts:
+            seg: dict[str, Any] = {"start": p_start, "end": p_end}
+            if mixed_strands and p_strand in (-1, 1):
+                seg["strand"] = int(p_strand)
+            segments.append(seg)
         qualifiers = {
             str(key): [str(value) for value in values]
             if isinstance(values, (list, tuple))
@@ -433,6 +445,7 @@ def _features_from_seqrecord(
                     "type": str(getattr(source_feature, "type", "misc_feature")),
                     "strand": loc_strand,
                     "segments": segments,
+                    **({"start": wrap_start, "end": wrap_end, "wraps_origin": True} if wraps_origin else {}),
                     "qualifiers": qualifiers,
                     "location": str(location),
                 },
