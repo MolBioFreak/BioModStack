@@ -220,7 +220,7 @@ export function RnaStructureViewer({
 
     return (
         <div className={`h-full w-full overflow-auto bg-slate-950/80 ${className || ''}`}>
-            <div className="sticky top-0 z-10 border-b border-slate-800 bg-slate-950/95 px-4 py-3">
+            <div className="sticky top-0 z-10 border-b border-slate-800 bg-slate-950/90 px-4 py-3">
                 <div className="flex flex-wrap items-center gap-2 text-xs">
                     <span className="rounded-full border border-violet-500/40 bg-violet-500/10 px-2 py-1 font-medium text-violet-200">
                         {modeLabel(displayMode)}

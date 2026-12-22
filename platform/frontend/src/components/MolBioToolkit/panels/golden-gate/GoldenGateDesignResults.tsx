@@ -142,7 +142,7 @@ export function GoldenGateKpiStrip({
       data-gg-kpi-strip="true"
       className="grid grid-cols-2 gap-2.5 sm:grid-cols-4"
     >
-      <div className="rounded-lg border border-slate-700/80 bg-slate-950/75 px-3 py-2.5">
+      <div className="rounded-lg border border-slate-700/80 bg-slate-950/80 px-3 py-2.5">
         <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">Product bp</div>
         <div className="mt-1 font-mono text-base font-bold tabular-nums text-slate-100">
           {productBp !== null ? `${productBp.toLocaleString()} bp` : '—'}
@@ -152,7 +152,7 @@ export function GoldenGateKpiStrip({
         </div>
       </div>
 
-      <div className="rounded-lg border border-slate-700/80 bg-slate-950/75 px-3 py-2.5">
+      <div className="rounded-lg border border-slate-700/80 bg-slate-950/80 px-3 py-2.5">
         <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">Primers</div>
         <div className="mt-1 font-mono text-base font-bold tabular-nums text-slate-100">
           {primerCount !== null ? `${primerCount} ${primerCount === 1 ? 'oligo' : 'oligos'}` : '—'}
@@ -162,7 +162,7 @@ export function GoldenGateKpiStrip({
         </div>
       </div>
 
-      <div className="rounded-lg border border-slate-700/80 bg-slate-950/75 px-3 py-2.5">
+      <div className="rounded-lg border border-slate-700/80 bg-slate-950/80 px-3 py-2.5">
         <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">Empirical f_set %</div>
         <div className={`mt-1 font-mono text-base font-bold tabular-nums ${fSetTone}`}>
           {fSet !== null ? `${(fSet * 100).toFixed(1)}%` : 'Unscored'}
@@ -172,7 +172,7 @@ export function GoldenGateKpiStrip({
         </div>
       </div>
 
-      <div className="rounded-lg border border-slate-700/80 bg-slate-950/75 px-3 py-2.5">
+      <div className="rounded-lg border border-slate-700/80 bg-slate-950/80 px-3 py-2.5">
         <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">Residual Sites / Status</div>
         <div className={`mt-1 font-mono text-base font-bold tabular-nums ${sitesTone}`}>
           {residualSites !== null ? `${residualSites} ${shortEnzyme}` : 'Ready'}
@@ -234,7 +234,7 @@ function GoldenGatePrimerCards({
             <div
               key={p.id}
               data-gg-primer-card={p.id}
-              className="space-y-1.5 rounded-lg border border-slate-700/80 bg-slate-950/85 px-3 py-2.5"
+              className="space-y-1.5 rounded-lg border border-slate-700/80 bg-slate-950/80 px-3 py-2.5"
             >
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                 <div className="flex flex-wrap items-center gap-1.5">
@@ -808,7 +808,7 @@ function fidelityMatrixCellStyle(
     return { className: 'border-emerald-500/40 bg-emerald-500/20 text-emerald-200', kind: 'diagonal', intensity: 'low' };
   }
   if (observations === 0) {
-    return { className: 'border-slate-800/90 bg-slate-950/75 text-slate-500', kind: 'off-diagonal', intensity: 'zero' };
+    return { className: 'border-slate-800/90 bg-slate-950/80 text-slate-500', kind: 'off-diagonal', intensity: 'zero' };
   }
   if (ratio >= 0.05 || observations >= 50) {
     return { className: 'border-rose-400/60 bg-rose-500/35 text-rose-100 font-semibold', kind: 'off-diagonal', intensity: 'high' };
@@ -877,7 +877,7 @@ function PryorFidelityHeatmap({
   return (
     <div
       data-gg-fidelity-matrix="true"
-      className="space-y-2.5 rounded-xl border border-slate-700/85 bg-slate-950/75 p-3"
+      className="space-y-2.5 rounded-xl border border-slate-700/85 bg-slate-950/80 p-3"
     >
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div>

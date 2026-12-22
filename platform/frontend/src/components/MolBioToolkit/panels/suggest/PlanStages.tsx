@@ -17,7 +17,7 @@ export function StageHeading({ n, title, right }: { n: number; title: string; ri
 /** Stage 1 card. With `plain`, children render unwrapped (used by methods that keep their own layout). */
 export function SetupCard({ children, plain = false, right }: { children: ReactNode; plain?: boolean; right?: ReactNode }) {
     if (plain) return <>{children}</>;
-    return <div data-stage="setup" className="min-w-0 space-y-3 rounded-xl border border-[#24324a] bg-[#0f172a] p-3.5">
+    return <div data-stage="setup" className="min-w-0 space-y-3 rounded-xl border border-slate-700 bg-slate-950 p-3.5">
         <StageHeading n={1} title="Setup" right={right} />
         {children}
     </div>;
@@ -79,8 +79,8 @@ export function PlanCard({
     const borderAndBg = selected
         ? 'border-blue-500 bg-blue-600/12 ring-1 ring-blue-400/30'
         : featured
-            ? 'border-[#3b5aa0] bg-[#131f36]'
-            : 'border-[#24324a] bg-[#0f172a] hover:border-slate-600';
+            ? 'border-blue-500/60 bg-slate-900'
+            : 'border-slate-700 bg-slate-950 hover:border-slate-600';
 
     return (
         <li
@@ -128,7 +128,7 @@ export function WorkupStage({ children }: { children: ReactNode }) {
 }
 
 export function WorkupBlock({ title, children }: { title: ReactNode; children: ReactNode }) {
-    return <div data-workup-block className="min-w-0 space-y-1.5 rounded-xl border border-[#24324a] bg-[#0f172a] p-3">
+    return <div data-workup-block className="min-w-0 space-y-1.5 rounded-xl border border-slate-700 bg-slate-950 p-3">
         <div className="min-w-0 break-words font-semibold text-slate-100">{title}</div>
         {children}
     </div>;

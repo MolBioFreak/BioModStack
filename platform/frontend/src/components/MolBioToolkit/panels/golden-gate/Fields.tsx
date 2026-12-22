@@ -20,7 +20,7 @@ export const ggSelect =
 export const ggCard =
   'rounded-xl border border-slate-700/80 bg-slate-900/65 p-3.5 space-y-3';
 export const ggFieldset =
-  'rounded-lg border border-slate-700/80 bg-slate-950/55 p-3 space-y-2';
+  'rounded-lg border border-slate-700/80 bg-slate-950/60 p-3 space-y-2';
 export const ggLegend =
   'px-1.5 text-[11px] font-semibold uppercase tracking-wide text-slate-300';
 export const ggDetails =

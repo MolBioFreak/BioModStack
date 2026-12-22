@@ -149,7 +149,7 @@ export function AssemblyFragmentAddBar({
     onAddPastedFragment: () => void;
 }) {
     return (
-        <div className="space-y-3 rounded-xl border border-[#24324a] bg-[#131f36] p-3.5">
+        <div className="space-y-3 rounded-xl border border-slate-700 bg-slate-900 p-3.5">
             <div className="flex flex-wrap gap-2">
                 <button
                     type="button"
@@ -222,7 +222,7 @@ export function AssemblyFragmentList({
                     No fragments in the basket yet.
                 </div>
             ) : fragments.map((fragment, index) => (
-                <div key={fragment.id} className="space-y-3 rounded-xl border border-[#24324a] bg-[#131f36] p-3.5">
+                <div key={fragment.id} className="space-y-3 rounded-xl border border-slate-700 bg-slate-900 p-3.5">
                     <div className="flex flex-wrap items-center justify-between gap-3">
                         <div className="min-w-0">
                             <div className="font-medium text-slate-100">{fragment.name}</div>

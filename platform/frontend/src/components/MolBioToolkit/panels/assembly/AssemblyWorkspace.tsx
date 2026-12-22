@@ -63,19 +63,19 @@ export function AssemblyPanel({
     };
 
     const actionCard = (
-        <div className="space-y-3 rounded-xl border border-[#24324a] bg-[#131f36] p-3.5">
+        <div className="space-y-3 rounded-xl border border-slate-700 bg-slate-900 p-3.5">
             <input
                 value={ctrl.saveName}
                 onChange={(event) => ctrl.setSaveName(event.target.value)}
                 placeholder="Product name"
-                className="w-full rounded-lg border border-slate-700 bg-[#0f172a] px-3 py-2 text-slate-100 placeholder:text-slate-500"
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-slate-100 placeholder:text-slate-500"
             />
             <textarea
                 value={ctrl.saveDescription}
                 onChange={(event) => ctrl.setSaveDescription(event.target.value)}
                 rows={2}
                 placeholder="Optional description or provenance notes"
-                className="w-full rounded-lg border border-slate-700 bg-[#0f172a] px-3 py-2 text-xs text-slate-100 placeholder:text-slate-500"
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100 placeholder:text-slate-500"
             />
             {!(ctrl.mode === 'gibson' && ctrl.gibsonWorkflow === 'design') && (
                 <div className="flex gap-2">

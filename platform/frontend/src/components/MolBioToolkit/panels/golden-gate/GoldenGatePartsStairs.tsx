@@ -411,7 +411,7 @@ export function GoldenGatePartsStairs({
               <div
                 key={part.id}
                 data-gg-stair-row={part.id}
-                className="grid grid-cols-1 gap-2 rounded-lg border border-slate-700/80 bg-slate-950/75 px-2.5 py-2 @lg:grid-cols-[24px_minmax(130px,175px)_minmax(0,1fr)_auto_auto] @lg:items-center"
+                className="grid grid-cols-1 gap-2 rounded-lg border border-slate-700/80 bg-slate-950/80 px-2.5 py-2 @lg:grid-cols-[24px_minmax(130px,175px)_minmax(0,1fr)_auto_auto] @lg:items-center"
               >
                 <div className="flex items-center gap-2 @lg:contents">
                   <span

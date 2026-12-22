@@ -33,7 +33,7 @@ export function MobileMolBioToolbar({
         <header
             data-molbio-mobile-toolbar="true"
             style={{ paddingTop: 'calc(env(safe-area-inset-top) + 0.75rem)' }}
-            className="z-40 grid flex-shrink-0 grid-cols-[auto_auto_minmax(0,1fr)] items-center gap-2 border-b border-slate-700 bg-slate-950/95 pb-2 pl-[max(env(safe-area-inset-left),0.75rem)] pr-[max(env(safe-area-inset-right),0.75rem)] shadow-lg"
+            className="z-40 grid flex-shrink-0 grid-cols-[auto_auto_minmax(0,1fr)] items-center gap-2 border-b border-slate-700 bg-slate-950/90 pb-2 pl-[max(env(safe-area-inset-left),0.75rem)] pr-[max(env(safe-area-inset-right),0.75rem)] shadow-lg"
         >
             <button
                 type="button"

@@ -56,6 +56,7 @@ export function PrimerPanel({
                 options={tmOptions}
                 settings={tmSettings}
                 onChange={onTmSettingsChange}
+                defaultCollapsed
             />
 
             {ctrl.activeTab === 'sequence' && (

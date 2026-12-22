@@ -1,6 +1,6 @@
 /*
  * Legacy Tailwind palette compatibility layer.
- * Remaps hardcoded bg-slate-*/text-slate-*/border-slate-* classes onto theme variables.
+ * Remaps hardcoded bg-slate-*, text-slate-*, and border-slate-* classes onto theme variables.
  * New code must use semantic @theme tokens and src/components/ui/ primitives instead.
  */
 

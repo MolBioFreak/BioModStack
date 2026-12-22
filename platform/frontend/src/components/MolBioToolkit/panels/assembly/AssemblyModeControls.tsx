@@ -190,7 +190,7 @@ export function AssemblyResultSummary({
     onLoadResult: () => void;
 }) {
     return (
-        <div ref={(el) => el?.scrollIntoView?.({ block: 'nearest' })} className="space-y-3 rounded-xl border border-[#24324a] bg-[#131f36] p-3.5">
+        <div ref={(el) => el?.scrollIntoView?.({ block: 'nearest' })} className="space-y-3 rounded-xl border border-slate-700 bg-slate-900 p-3.5">
             <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
                     <div className="font-medium text-slate-100">{result.message}</div>

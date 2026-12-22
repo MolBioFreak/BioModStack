@@ -570,7 +570,7 @@ function SelectedPairDuplexInspector({
                 </span>
             </div>
 
-            <div className="rounded-lg border border-slate-800 bg-[#070f1c] p-3 font-mono text-[11px] leading-relaxed">
+            <div className="rounded-lg border border-slate-800 bg-slate-950 p-3 font-mono text-[11px] leading-relaxed">
                 <div className="mb-1.5 font-sans text-[11px] text-slate-400">
                     {viz.source === 'viennarna'
                         ? `ViennaRNA mfe_dimer (intramolecular pairs forbidden) — ${viz.pairCount} intermolecular bp:`

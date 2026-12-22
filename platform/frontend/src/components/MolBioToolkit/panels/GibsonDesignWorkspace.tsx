@@ -443,13 +443,13 @@ export function GibsonDesignWorkspace({
                 />
             )}
 
-            <div className="grid gap-3 rounded-xl border border-[#24324a] bg-[#131f36] p-3.5 sm:grid-cols-4">
+            <div className="grid gap-3 rounded-xl border border-slate-700 bg-slate-900 p-3.5 sm:grid-cols-4">
                 <label className="space-y-1">
                     <span className="text-[11px] uppercase tracking-[0.12em] text-slate-400">Product topology</span>
                     <select
                         value={circular ? 'circular' : 'linear'}
                         onChange={(event) => setCircular(event.target.value === 'circular')}
-                        className="w-full rounded-lg border border-slate-700 bg-[#0f172a] px-2.5 py-1.5 text-xs text-slate-100"
+                        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100"
                     >
                         <option value="circular">Circular plasmid</option>
                         <option value="linear">Linear product</option>
@@ -463,7 +463,7 @@ export function GibsonDesignWorkspace({
                         max={80}
                         value={overlap}
                         onChange={(event) => setOverlap(Number(event.target.value))}
-                        className="w-full rounded-lg border border-slate-700 bg-[#0f172a] px-2.5 py-1.5 text-xs text-slate-100"
+                        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100"
                     />
                     <div className="text-[11px] text-slate-500">15–80 nt</div>
                 </label>
@@ -476,7 +476,7 @@ export function GibsonDesignWorkspace({
                         step={0.5}
                         value={targetTm}
                         onChange={(event) => setTargetTm(Number(event.target.value))}
-                        className="w-full rounded-lg border border-slate-700 bg-[#0f172a] px-2.5 py-1.5 text-xs text-slate-100"
+                        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100"
                     />
                     <div className="text-[11px] text-slate-500">°C</div>
                 </label>
@@ -488,14 +488,14 @@ export function GibsonDesignWorkspace({
                         max={30}
                         value={minAnneal}
                         onChange={(event) => setMinAnneal(Number(event.target.value))}
-                        className="w-full rounded-lg border border-slate-700 bg-[#0f172a] px-2.5 py-1.5 text-xs text-slate-100"
+                        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100"
                     />
                     <div className="text-[11px] text-slate-500">nt</div>
                 </label>
             </div>
 
             {junctionRows.length > 0 && (
-                <div data-junction-editor className="space-y-2 rounded-xl border border-[#24324a] bg-[#131f36] p-3.5">
+                <div data-junction-editor className="space-y-2 rounded-xl border border-slate-700 bg-slate-900 p-3.5">
                     <div className="text-[11px] font-bold uppercase tracking-[0.06em] text-slate-400">Junction overlaps</div>
                     <p className="text-xs text-slate-400">Build bottom-up: order your parts, then set each junction&apos;s overlap; a part of 40 nt or less is carried as a linker on its neighbours&apos; primers.</p>
                     {junctionRows.map(({ left, right }) => {
@@ -511,13 +511,13 @@ export function GibsonDesignWorkspace({
                                     placeholder={String(overlap)}
                                     value={edit?.overlap ?? ''}
                                     onChange={(event) => editJunction(left.id, { overlap: event.target.value })}
-                                    className="w-full rounded-lg border border-slate-700 bg-[#0f172a] px-2 py-1.5 text-xs text-slate-100"
+                                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 text-xs text-slate-100"
                                 />
                                 <select
                                     aria-label={`Overlap distribution after ${left.name}`}
                                     value={edit?.distribution ?? ''}
                                     onChange={(event) => editJunction(left.id, { distribution: event.target.value as '' | GibsonJunctionDistribution })}
-                                    className="w-full rounded-lg border border-slate-700 bg-[#0f172a] px-2 py-1.5 text-xs text-slate-100"
+                                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 text-xs text-slate-100"
                                 >
                                     <option value="">Auto</option>
                                     {(['split', 'left', 'right'] as const).map((value) => {
@@ -552,7 +552,7 @@ export function GibsonDesignWorkspace({
                     <section
                         data-gibson-primer-cards="true"
                         aria-label="Live Gibson overlap primer set"
-                        className="space-y-3 rounded-xl border border-[#24324a] bg-[#131f36] p-4 shadow-sm"
+                        className="space-y-3 rounded-xl border border-slate-700 bg-slate-900 p-4 shadow-sm"
                     >
                         <div className="flex flex-wrap items-center justify-between gap-2">
                             <h5 className="text-[11px] font-bold uppercase tracking-[0.06em] text-slate-400">
@@ -595,7 +595,7 @@ export function GibsonDesignWorkspace({
                         )}
 
                         {result.primers.length === 0 ? (
-                            <div className="rounded-lg border border-dashed border-slate-700 bg-[#0f172a] px-3 py-3 text-xs text-slate-400">
+                            <div className="rounded-lg border border-dashed border-slate-700 bg-slate-950 px-3 py-3 text-xs text-slate-400">
                                 No PCR primers were generated for ready-linear inputs.
                             </div>
                         ) : (
@@ -623,10 +623,10 @@ export function GibsonDesignWorkspace({
                                             key={group.fragmentId}
                                             data-gibson-primer-card={group.fragmentId}
                                             onClick={() => setSelectedFragmentId(group.fragmentId)}
-                                            className={`flex min-w-0 cursor-pointer flex-col gap-2 rounded-lg border bg-[#0f172a] p-3 transition-colors ${
+                                            className={`flex min-w-0 cursor-pointer flex-col gap-2 rounded-lg border bg-slate-950 p-3 transition-colors ${
                                                 isSelected
                                                     ? 'border-teal-400/60 ring-1 ring-teal-400/20'
-                                                    : 'border-[#24324a] hover:border-slate-600'
+                                                    : 'border-slate-700 hover:border-slate-600'
                                             }`}
                                         >
                                             <div className="flex items-center justify-between gap-2 text-xs">
@@ -696,7 +696,7 @@ export function GibsonDesignWorkspace({
                     </section>
 
                     {/* RESULT SUMMARY, VALIDATED JUNCTIONS & PROVENANCE FOOTER */}
-                    <div className="space-y-4 rounded-xl border border-[#24324a] bg-[#131f36] p-4">
+                    <div className="space-y-4 rounded-xl border border-slate-700 bg-slate-900 p-4">
                         <div className="flex flex-wrap items-start justify-between gap-3">
                             <div>
                                 <div className="font-medium text-slate-100">Exact intended product selected</div>
@@ -730,7 +730,7 @@ export function GibsonDesignWorkspace({
                             <div className="text-[11px] font-bold uppercase tracking-[0.06em] text-slate-400">Validated junctions</div>
                             <div className="grid gap-2 @3xl:grid-cols-2">
                                 {result.selected_product.junctions.map((junction, index) => (
-                                    <div key={`${junction.left_fragment_id}:${junction.right_fragment_id}:${index}`} className="rounded-lg border border-slate-800 bg-[#0f172a] px-3 py-2">
+                                    <div key={`${junction.left_fragment_id}:${junction.right_fragment_id}:${index}`} className="rounded-lg border border-slate-800 bg-slate-950 px-3 py-2">
                                         <div className="text-xs font-medium text-slate-200">{junction.left_fragment_name} → {junction.right_fragment_name}</div>
                                         <div className="mt-1 text-xs text-slate-400">{junction.overlap_length} nt overlap{typeof junction.overlap_tm === 'number' ? ` • overlap Tm ${junction.overlap_tm.toFixed(1)} °C` : ''}{typeof junction.overlap_gc === 'number' ? ` • GC ${junction.overlap_gc.toFixed(1)} %` : ''}{junction.distribution ? ` • ${DISTRIBUTION_LABEL[junction.distribution] ?? junction.distribution}` : ''}</div>
                                         {junction.notes.length > 0 && <div className="mt-1 text-[11px] text-amber-300">{junction.notes.join(' • ')}</div>}

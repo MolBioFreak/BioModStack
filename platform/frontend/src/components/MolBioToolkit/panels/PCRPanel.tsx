@@ -550,6 +550,7 @@ export function PCRPanel(props: PCRPanelProps) {
                 options={tmOptions}
                 settings={tmSettings}
                 onChange={onTmSettingsChange}
+                defaultCollapsed
             />
 
             <div className="space-y-1">

@@ -403,8 +403,8 @@ export function MutagenesisPanel({
     const [codonIndex, setCodonIndex] = useState<number>(1);
     const [targetAa, setTargetAa] = useState<string>('H');
     const [degenerateCodon, setDegenerateCodon] = useState<string>('NNK');
-    const [pos1Based, setPos1Based] = useState<number>(selection ? selection.start + 1 : 1);
-    const [end1Based, setEnd1Based] = useState<number>(selection ? Math.max(selection.start + 1, selection.end) : 1);
+    const [pos1Based, setPos1Based] = useState<number>(selection ? Math.max(1, selection.start + 1) : 1);
+    const [end1Based, setEnd1Based] = useState<number>(selection ? Math.max(1, selection.start + 1, selection.end) : 1);
     const [replacementBases, setReplacementBases] = useState<string>('');
     const [insertBases, setInsertBases] = useState<string>('');
 
@@ -1159,7 +1159,7 @@ export function MutagenesisPanel({
                                             <div
                                                 key={`diff-${win.summary.index}`}
                                                 data-sdm-diff-edit={win.summary.index}
-                                                className="space-y-2 rounded-lg border border-slate-800 bg-slate-950/75 p-2.5"
+                                                className="space-y-2 rounded-lg border border-slate-800 bg-slate-950/80 p-2.5"
                                             >
                                                 <div className="flex flex-wrap items-center justify-between gap-2">
                                                     <div className="flex flex-wrap items-center gap-1.5">

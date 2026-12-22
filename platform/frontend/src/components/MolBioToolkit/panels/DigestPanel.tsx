@@ -561,7 +561,7 @@ function DigestEndOperationsCard({
                 </span>
             </div>
 
-            {simulation.fragments.length > 1 && (
+            {simulation.fragments.length > 1 && simulation.fragments.length <= 8 && (
                 <div className="flex flex-wrap items-center gap-1.5">
                     <span className="text-[11px] text-slate-400">Fragment:</span>
                     {simulation.fragments.map((frag) => {
@@ -580,6 +580,44 @@ function DigestEndOperationsCard({
                             </button>
                         );
                     })}
+                </div>
+            )}
+            {simulation.fragments.length > 8 && (
+                <div className="flex flex-wrap items-center gap-2">
+                    <label className="flex items-center gap-1.5 text-[11px] text-slate-400">
+                        <span>Inspect fragment ({simulation.fragments.length} total):</span>
+                        <select
+                            aria-label="Inspect digest fragment"
+                            value={fragment.fragment_index}
+                            onChange={(e) => onSelectFragment(Number(e.target.value))}
+                            className="rounded border border-slate-600 bg-slate-800 px-2 py-1 font-mono text-[11px] text-slate-100"
+                        >
+                            {simulation.fragments.map((frag) => (
+                                <option key={frag.fragment_index} value={frag.fragment_index}>
+                                    #{frag.fragment_index + 1} · {frag.reference_span_bp.toLocaleString()} bp
+                                </option>
+                            ))}
+                        </select>
+                    </label>
+                    {[...simulation.fragments]
+                        .sort((a, b) => b.reference_span_bp - a.reference_span_bp)
+                        .slice(0, 4)
+                        .map((frag) => {
+                            const active = frag.fragment_index === fragment.fragment_index;
+                            return (
+                                <button
+                                    key={frag.fragment_index}
+                                    type="button"
+                                    onClick={() => onSelectFragment(frag.fragment_index)}
+                                    className={`rounded border px-2 py-0.5 font-mono text-[11px] transition-colors ${active
+                                        ? 'border-amber-400/70 bg-amber-500/20 text-amber-200'
+                                        : 'border-slate-700 bg-slate-800/80 text-slate-300 hover:border-slate-500'
+                                    }`}
+                                >
+                                    #{frag.fragment_index + 1} · {frag.reference_span_bp.toLocaleString()} bp
+                                </button>
+                            );
+                        })}
                 </div>
             )}
 

@@ -33,7 +33,7 @@ export function GoldenGateOrderList({ proposal }: { proposal: SuggestGoldenGateP
   const method = summary?.method ?? rows.find(r => r.preparation !== 'donor')?.preparation ?? 'synthesis';
 
   return (
-    <div aria-label="Order list" className="space-y-2 rounded-lg border border-slate-700/80 bg-slate-950/75 p-2.5 text-xs">
+    <div aria-label="Order list" className="space-y-2 rounded-lg border border-slate-700/80 bg-slate-950/80 p-2.5 text-xs">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="font-semibold text-slate-100">Order list</div>
         {toOrder.length > 0 && (

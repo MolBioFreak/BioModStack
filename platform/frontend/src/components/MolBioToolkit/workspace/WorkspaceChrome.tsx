@@ -310,8 +310,9 @@ export function SequencingResultsBanner({
     isDirty?: boolean;
 }) {
     void selectedSequenceId;
+    const hasHistory = ngsWorkups.length > 0 || ngsWorkupStatus !== 'ready' || hasNextPage;
     return (
-        <section className="mx-3 mt-2 rounded border border-slate-700 bg-slate-800/60 px-3 py-2 text-xs" aria-label="Sequencing results">
+        <section className={`mx-3 ${hasHistory ? 'mt-2 px-3 py-2' : 'mt-1 px-2.5 py-1'} rounded border border-slate-700 bg-slate-800/60 text-xs`} aria-label="Sequencing results">
             <div className="flex flex-wrap items-start justify-between gap-x-3 gap-y-1">
                 {(ngsWorkups.length > 0 || ngsWorkupStatus !== 'ready' || hasNextPage) && (
                     <details className="min-w-0 flex-1">

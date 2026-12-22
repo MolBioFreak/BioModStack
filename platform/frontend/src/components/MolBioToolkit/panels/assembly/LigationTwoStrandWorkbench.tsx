@@ -433,7 +433,7 @@ export function LigationTwoStrandWorkbench({
         <section
             data-ligation-workbench="true"
             aria-label="2-strand junction sealing and physical end workbench"
-            className="flex min-w-0 flex-col gap-3 rounded-xl border border-[#24324a] bg-[#131f36] p-4 shadow-sm"
+            className="flex min-w-0 flex-col gap-3 rounded-xl border border-slate-700 bg-slate-900 p-4 shadow-sm"
         >
             <div className="flex flex-wrap items-center justify-between gap-2">
                 <h5 className="text-[11px] font-bold uppercase tracking-[0.06em] text-slate-400">
@@ -445,9 +445,9 @@ export function LigationTwoStrandWorkbench({
             </div>
 
             {/* EXPLICIT 2-STRAND JUNCTION VIEW */}
-            <div className="space-y-3 rounded-xl border border-[#24324a] bg-[#0b1120] p-3.5">
+            <div className="space-y-3 rounded-xl border border-slate-700 bg-slate-950 p-3.5">
                 {builtJunctions.length === 0 ? (
-                    <div className="rounded-lg border border-dashed border-slate-700 bg-[#0f172a] px-3 py-4 text-xs text-slate-400">
+                    <div className="rounded-lg border border-dashed border-slate-700 bg-slate-950 px-3 py-4 text-xs text-slate-400">
                         No ligation junctions configured yet. Add fragments or run Suggest plan to inspect 2-strand sealing.
                     </div>
                 ) : (
@@ -473,7 +473,7 @@ export function LigationTwoStrandWorkbench({
                                     </span>
                                 </div>
 
-                                <div className="overflow-x-auto rounded-lg border border-slate-800 bg-[#0f172a] px-3 py-2.5 font-mono text-xs leading-7">
+                                <div className="overflow-x-auto rounded-lg border border-slate-800 bg-slate-950 px-3 py-2.5 font-mono text-xs leading-7">
                                     {/* Top strand 5' -> 3' */}
                                     <div className="flex flex-wrap items-center gap-x-1 whitespace-nowrap">
                                         <span className="text-slate-400">5&prime;-...{junction.leftTopFlank}</span>
@@ -532,7 +532,7 @@ export function LigationTwoStrandWorkbench({
                             Physical End Operations
                         </span>
                         {!readOnly && onApplyEndOperation && (
-                            <div className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-[#0f172a] p-0.5 text-[11px]">
+                            <div className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-950 p-0.5 text-[11px]">
                                 {([['both', 'Both ends'], ['left', 'Left'], ['right', 'Right']] as const).map(([value, label]) => (
                                     <button
                                         key={value}
@@ -564,7 +564,7 @@ export function LigationTwoStrandWorkbench({
                                 <div
                                     key={fragment.id}
                                     data-ligation-fragment-card={fragment.id}
-                                    className="flex min-w-0 flex-col gap-2 rounded-lg border border-[#24324a] bg-[#0f172a] p-3"
+                                    className="flex min-w-0 flex-col gap-2 rounded-lg border border-slate-700 bg-slate-950 p-3"
                                 >
                                     <div className="flex items-center justify-between gap-2 text-xs">
                                         <strong className="truncate font-semibold text-slate-100" title={fragment.name}>
@@ -637,7 +637,7 @@ export function LigationTwoStrandWorkbench({
             )}
 
             {/* BMS PHYSICAL SEAL CHECK FOOTER */}
-            <div className="mt-auto flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#24324a] bg-[#0f172a] px-3 py-2.5 text-xs text-slate-300">
+            <div className="mt-auto flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2.5 text-xs text-slate-300">
                 <div className="min-w-0 flex-1 leading-relaxed">
                     <strong className="font-semibold text-slate-100">BMS Physical Seal Check:</strong>{' '}
                     {sealCheckText}

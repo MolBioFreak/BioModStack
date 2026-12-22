@@ -7,6 +7,7 @@ interface PrimerTmSettingsPanelProps {
     settings: PrimerTmSettings;
     onChange: (settings: PrimerTmSettings) => void;
     title?: string;
+    defaultCollapsed?: boolean;
 }
 
 function NumericInput({
@@ -44,7 +45,9 @@ export function PrimerTmSettingsPanel({
     settings,
     onChange,
     title = 'Tm Model',
+    defaultCollapsed = false,
 }: PrimerTmSettingsPanelProps) {
+    const [expanded, setExpanded] = useState(!defaultCollapsed);
     const [showChemistry, setShowChemistry] = useState(false);
 
     const algorithms = useMemo(
@@ -78,22 +81,57 @@ export function PrimerTmSettingsPanel({
         });
     };
 
+    const saltLabel = compatibleSalts.find((option) => option.id === settings.salt_correction)?.label || settings.salt_correction;
+    const summaryText = `${algorithm?.label || settings.algorithm} · ${saltLabel} · ${settings.na_mM} mM Na⁺ · ${settings.mg_mM} mM Mg²⁺ · ${settings.primer_concentration_nM} nM`;
+
+    if (!expanded) {
+        return (
+            <div
+                data-tm-settings-collapsed="true"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-700 bg-slate-900/70 px-3 py-1.5 text-xs"
+            >
+                <div className="flex min-w-0 flex-wrap items-center gap-2">
+                    <span className="font-semibold text-slate-200">{title}:</span>
+                    <span className="truncate font-mono text-[11px] text-slate-400">{summaryText}</span>
+                </div>
+                <button
+                    type="button"
+                    onClick={() => setExpanded(true)}
+                    className="shrink-0 rounded border border-slate-600 bg-slate-800 px-2 py-0.5 text-[11px] font-medium text-slate-200 hover:border-slate-500 hover:bg-slate-700"
+                >
+                    Edit chemistry ▾
+                </button>
+            </div>
+        );
+    }
+
     return (
         <div className="rounded border border-slate-700 bg-slate-800/70 p-3 space-y-3">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                     <div className="text-sm font-medium text-slate-200">{title}</div>
                     <div className="text-xs text-slate-500">
                         Shared calculation model for {sequenceType.toUpperCase()} oligos
                     </div>
                 </div>
-                <button
-                    type="button"
-                    onClick={() => setShowChemistry((current) => !current)}
-                    className="rounded bg-slate-700 px-2 py-1 text-xs text-slate-300 hover:bg-slate-600"
-                >
-                    {showChemistry ? 'Hide Chemistry' : 'Show Chemistry'}
-                </button>
+                <div className="flex items-center gap-1.5">
+                    <button
+                        type="button"
+                        onClick={() => setShowChemistry((current) => !current)}
+                        className="rounded bg-slate-700 px-2 py-1 text-xs text-slate-300 hover:bg-slate-600"
+                    >
+                        {showChemistry ? 'Hide Chemistry' : 'Show Chemistry'}
+                    </button>
+                    {defaultCollapsed && (
+                        <button
+                            type="button"
+                            onClick={() => setExpanded(false)}
+                            className="rounded border border-slate-600 bg-slate-800 px-2 py-1 text-xs text-slate-300 hover:bg-slate-700"
+                        >
+                            Collapse ▴
+                        </button>
+                    )}
+                </div>
             </div>
 
             <div className="grid grid-cols-1 gap-2">

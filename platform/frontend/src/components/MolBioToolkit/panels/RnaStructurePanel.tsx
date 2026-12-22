@@ -416,7 +416,7 @@ export function RnaPredictedStemsCard({ result }: { result: RnaStructureResult }
                         <div
                             key={stem.id}
                             data-rna-stem-id={stem.id}
-                            className="flex items-center justify-between gap-2.5 rounded-lg border border-slate-800 bg-slate-950/75 px-3 py-2"
+                            className="flex items-center justify-between gap-2.5 rounded-lg border border-slate-800 bg-slate-950/80 px-3 py-2"
                         >
                             <div className="min-w-0">
                                 <div className="flex flex-wrap items-center gap-1.5">

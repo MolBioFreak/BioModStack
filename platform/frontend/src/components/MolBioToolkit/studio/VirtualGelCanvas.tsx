@@ -205,27 +205,36 @@ export function VirtualGelCanvas({
         }
         const MIN_GAP = 12;
         const minY = gelTop + 6;
-        const maxY = svgHeight - 8;
-        for (let i = 1; i < groups.length; i += 1) {
-            if (groups[i].labelY - groups[i - 1].labelY < MIN_GAP) {
-                groups[i].labelY = groups[i - 1].labelY + MIN_GAP;
+        const maxY = svgHeight - 10;
+        const maxLabels = Math.max(4, Math.floor((maxY - minY) / MIN_GAP));
+        // When a dense multi-enzyme digest produces more unique bands than fit vertically,
+        // label selected bands plus the largest distinct bands so SVG text never overflows the gel.
+        const labeledGroups = groups.length <= maxLabels
+            ? groups
+            : [
+                ...groups.filter((g) => g.anySelected),
+                ...groups.filter((g) => !g.anySelected).slice(0, Math.max(0, maxLabels - groups.filter((g) => g.anySelected).length)),
+            ].sort((a, b) => a.y - b.y);
+        for (let i = 1; i < labeledGroups.length; i += 1) {
+            if (labeledGroups[i].labelY - labeledGroups[i - 1].labelY < MIN_GAP) {
+                labeledGroups[i].labelY = labeledGroups[i - 1].labelY + MIN_GAP;
             }
         }
-        if (groups.length > 0 && groups[groups.length - 1].labelY > maxY) {
-            const shift = groups[groups.length - 1].labelY - maxY;
-            for (const g of groups) g.labelY -= shift;
-            for (let i = groups.length - 2; i >= 0; i -= 1) {
-                if (groups[i + 1].labelY - groups[i].labelY < MIN_GAP) {
-                    groups[i].labelY = groups[i + 1].labelY - MIN_GAP;
+        if (labeledGroups.length > 0 && labeledGroups[labeledGroups.length - 1].labelY > maxY) {
+            const shift = labeledGroups[labeledGroups.length - 1].labelY - maxY;
+            for (const g of labeledGroups) g.labelY -= shift;
+            for (let i = labeledGroups.length - 2; i >= 0; i -= 1) {
+                if (labeledGroups[i + 1].labelY - labeledGroups[i].labelY < MIN_GAP) {
+                    labeledGroups[i].labelY = labeledGroups[i + 1].labelY - MIN_GAP;
                 }
             }
-            if (groups[0].labelY < minY) {
-                const upShift = minY - groups[0].labelY;
-                for (const g of groups) g.labelY += upShift;
+            if (labeledGroups[0].labelY < minY) {
+                const upShift = minY - labeledGroups[0].labelY;
+                for (const g of labeledGroups) g.labelY += upShift;
             }
         }
         const byRepIndex = new Map<number, { label: string; y: number; labelY: number; anySelected: boolean; count: number }>();
-        for (const g of groups) {
+        for (const g of labeledGroups) {
             const sortedIdx = [...g.indices].sort((a, b) => a - b);
             const label =
                 sortedIdx.length === 1

@@ -143,15 +143,15 @@ function GibsonProposal({
             </>
         }
     >
-        <div className="text-[#a6b3ca]">{proposal.counts.pcr} PCR · {proposal.counts.synthesis} synthesis ({synthBp} bp) · {proposal.counts.existing} existing</div>
-        <ul className="space-y-0.5 text-[#dbe4f5]">{proposal.fragments.map((f) => <li key={f.id} className="break-words">
+        <div className="text-slate-300">{proposal.counts.pcr} PCR · {proposal.counts.synthesis} synthesis ({synthBp} bp) · {proposal.counts.existing} existing</div>
+        <ul className="space-y-0.5 text-slate-100">{proposal.fragments.map((f) => <li key={f.id} className="break-words">
             {f.name}: {f.preparation}{f.source ? ` from ${f.source.id} ${f.source.start}–${f.source.end} (${f.source.strand === -1 ? '−' : '+'}${f.source.wraps_origin ? ', across origin' : ''})` : ''}{f.sequence ? ` · ${f.sequence.length} bp` : ''}
         </li>)}</ul>
-        {!!proposal.junctions?.length && <ul aria-label="Junction overlaps" className="space-y-0.5 text-[#a6b3ca]">{proposal.junctions.map((j, i) => {
+        {!!proposal.junctions?.length && <ul aria-label="Junction overlaps" className="space-y-0.5 text-slate-300">{proposal.junctions.map((j, i) => {
             const nameOf = (id: string) => proposal.fragments.find((f) => f.id === id)?.name ?? id;
             return <li key={`${j.left_id}:${j.right_id}:${i}`} className="break-words">
                 {nameOf(j.left_id)} → {nameOf(j.right_id)}: {j.overlap_length} nt{j.overlap_tm != null ? ` · Tm ${j.overlap_tm.toFixed(1)} °C` : ''}{j.overlap_gc != null ? ` · GC ${j.overlap_gc.toFixed(1)} %` : ''}
-                {j.notes?.map((n, k) => <span key={k} className="block text-[#ffb84a]">{n}</span>)}
+                {j.notes?.map((n, k) => <span key={k} className="block text-amber-300">{n}</span>)}
             </li>;
         })}</ul>}
     </PlanCard>;
@@ -161,10 +161,10 @@ function GibsonWorkup({ proposal }: { proposal: SuggestGibsonProposal }) {
     const primers = (proposal as unknown as { primers?: Array<{ id: string; tm?: number | null }> }).primers;
     const junctions = (proposal as unknown as { junctions?: Array<{ overlap_length?: number; overlap_tm?: number | null }> }).junctions;
     return <WorkupBlock title={`#${proposal.rank} workup`}>
-        {primers && primers.length > 0 && <div className="text-[#a6b3ca]">Primer Tm: {primers.map((p) => `${p.id} ${p.tm != null ? p.tm.toFixed(1) : '—'}`).join(', ')} °C</div>}
-        {junctions && junctions.length > 0 && <div className="text-[#a6b3ca]">Overlaps: {junctions.map((j) => `${j.overlap_length ?? '?'} nt${j.overlap_tm != null ? ` (Tm ${j.overlap_tm.toFixed(1)} °C)` : ''}`).join(', ')}</div>}
-        <div className="break-words text-[#a6b3ca]">Features kept: {proposal.features.kept.join(', ') || 'none'} · removed: {proposal.features.removed.join(', ') || 'none'} · clipped: {proposal.features.clipped.join(', ') || 'none'}</div>
-        {proposal.notes.map((n, i) => <div key={i} className="text-[#939fb6]">{n}</div>)}
+        {primers && primers.length > 0 && <div className="text-slate-300">Primer Tm: {primers.map((p) => `${p.id} ${p.tm != null ? p.tm.toFixed(1) : '—'}`).join(', ')} °C</div>}
+        {junctions && junctions.length > 0 && <div className="text-slate-300">Overlaps: {junctions.map((j) => `${j.overlap_length ?? '?'} nt${j.overlap_tm != null ? ` (Tm ${j.overlap_tm.toFixed(1)} °C)` : ''}`).join(', ')}</div>}
+        <div className="break-words text-slate-300">Features kept: {proposal.features.kept.join(', ') || 'none'} · removed: {proposal.features.removed.join(', ') || 'none'} · clipped: {proposal.features.clipped.join(', ') || 'none'}</div>
+        {proposal.notes.map((n, i) => <div key={i} className="text-slate-400">{n}</div>)}
     </WorkupBlock>;
 }
 
@@ -195,7 +195,7 @@ function GoldenGateProposal({
             className={`cursor-pointer space-y-2 rounded-xl border p-3.5 transition-colors ${
                 selected
                     ? 'border-blue-500 bg-blue-600/12 ring-1 ring-blue-400/30'
-                    : 'border-[#24324a] bg-[#0f172a] hover:border-slate-600'
+                    : 'border-slate-700 bg-slate-950 hover:border-slate-600'
             }`}
         >
             <div className="flex flex-wrap items-start justify-between gap-2">
@@ -513,7 +513,7 @@ export function SuggestPlan({ builder = false, goldenGateOptions, selection, seq
     </div>;
     if (method === 'golden_gate' && ggMode === 'fragments') {
         const selectedMol = selectedTarget ? { name: selectedTarget.name, sequence: selectedTarget.sequence, circular: false } : null;
-        return <section aria-label="Suggest plan" className="@container space-y-3 rounded-xl border border-[#24324a] bg-[#131f36] p-4 text-xs shadow-sm">
+        return <section aria-label="Suggest plan" className="@container space-y-3 rounded-xl border border-slate-700 bg-slate-900 p-4 text-xs shadow-sm">
             <div className="flex items-center justify-between gap-2">
                 <h5 className="font-semibold text-slate-100">{builder ? 'Golden Gate target builder' : 'Suggest plan'}</h5>
                 {!builder && <button type="button" className="rounded px-2 py-0.5 text-slate-400 hover:bg-slate-800 hover:text-slate-200" onClick={() => setOpen(false)}>Close</button>}
@@ -531,7 +531,7 @@ export function SuggestPlan({ builder = false, goldenGateOptions, selection, seq
     const activeGoldenGateProposal = goldenGate?.proposals[selectedGoldenGateIndex] ?? goldenGate?.proposals[0] ?? null;
 
     return (
-        <section aria-label="Suggest plan" className="@container space-y-3.5 rounded-xl border border-[#24324a] bg-[#131f36] p-4 text-xs shadow-sm">
+        <section aria-label="Suggest plan" className="@container space-y-3.5 rounded-xl border border-slate-700 bg-slate-900 p-4 text-xs shadow-sm">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-2.5">
                 <div className="flex flex-wrap items-center gap-2">
                     <h5 className="text-sm font-bold text-slate-100">{builder ? 'Golden Gate target builder' : 'Suggest plan'}</h5>
@@ -560,13 +560,13 @@ export function SuggestPlan({ builder = false, goldenGateOptions, selection, seq
                                     ? value === 'gibson'
                                         ? 'border-teal-400/60 bg-teal-500/20 text-teal-100'
                                         : 'border-blue-500/60 bg-blue-600/20 text-blue-100'
-                                    : 'border-slate-700 bg-[#0f172a] text-slate-300 hover:border-slate-500'
+                                    : 'border-slate-700 bg-slate-950 text-slate-300 hover:border-slate-500'
                             }`}
                         >
                             {label}
                         </button>
                     ))}
-                    <span aria-disabled="true" className="rounded-lg border border-dashed border-[#293a59] px-3 py-1.5 text-slate-500">
+                    <span aria-disabled="true" className="rounded-lg border border-dashed border-slate-700 px-3 py-1.5 text-slate-500">
                         Gateway: not available yet
                     </span>
                 </div>
@@ -747,9 +747,9 @@ export function SuggestPlan({ builder = false, goldenGateOptions, selection, seq
                                             </>
                                         }
                                     >
-                                        <div className="text-[#dbe4f5]">{p.directional ? 'Directional' : 'Not directional'}{p.insert_orientation === 'forward' || p.insert_orientation === 'reverse' ? '' : ` · insert orientation: ${p.insert_orientation}`} · vector self-ligation: {p.vector_self_ligation}</div>
-                                        <div className="text-[#a6b3ca]">Vector {p.vector_length} bp + insert {p.insert_contributed_length} bp = product {p.product_length} bp</div>
-                                        {junctionLines(p.junction_sites).map((line, k) => <div key={k} className="break-words text-[#a6b3ca]">{line}</div>)}
+                                        <div className="text-slate-100">{p.directional ? 'Directional' : 'Not directional'}{p.insert_orientation === 'forward' || p.insert_orientation === 'reverse' ? '' : ` · insert orientation: ${p.insert_orientation}`} · vector self-ligation: {p.vector_self_ligation}</div>
+                                        <div className="text-slate-300">Vector {p.vector_length} bp + insert {p.insert_contributed_length} bp = product {p.product_length} bp</div>
+                                        {junctionLines(p.junction_sites).map((line, k) => <div key={k} className="break-words text-slate-300">{line}</div>)}
                                         <details className="text-slate-500" onClick={(e) => e.stopPropagation()}><summary className="cursor-pointer">Segments</summary>Retained backbone: {p.vector_source_segments.map(([a, b]) => `${a}–${b}`).join(', ')} · {p.kind === 'primer_tail' ? 'prepared insert' : 'donor'}: {p.insert_source_segments.map(([a, b]) => `${a}–${b}`).join(', ')}</details>
                                     </PlanCard>
                                 ))}
@@ -784,8 +784,8 @@ export function SuggestPlan({ builder = false, goldenGateOptions, selection, seq
                                                 {p.selection.primer_notes.map((note, j) => <p key={j}>{note}</p>)}
                                             </details>}
                                             <div className="flex flex-wrap items-center gap-2 pt-1">
-                                                {p.prepared_insert_sequence && <button type="button" className="rounded border border-[#3b4f73] px-2 py-0.5 text-[#83a7ff]" onClick={() => copy(p.prepared_insert_sequence!)}>Copy prepared insert DNA</button>}
-                                                <button type="button" className="rounded border border-[#3b4f73] px-2 py-0.5 text-[#83a7ff]" onClick={() => copy(p.product_sequence)}>Copy product DNA</button>
+                                                {p.prepared_insert_sequence && <button type="button" className="rounded border border-slate-600 px-2 py-0.5 text-blue-400" onClick={() => copy(p.prepared_insert_sequence!)}>Copy prepared insert DNA</button>}
+                                                <button type="button" className="rounded border border-slate-600 px-2 py-0.5 text-blue-400" onClick={() => copy(p.product_sequence)}>Copy product DNA</button>
                                             </div>
                                         </WorkupBlock>
                                     ))}
@@ -810,7 +810,7 @@ export function SuggestPlan({ builder = false, goldenGateOptions, selection, seq
                                     readOnly={true}
                                 />
                             ) : (
-                                <div className="space-y-3 rounded-xl border border-[#24324a] bg-[#0f172a] p-4">
+                                <div className="space-y-3 rounded-xl border border-slate-700 bg-slate-950 p-4">
                                     <div className="flex items-center justify-between gap-2">
                                         <h6 className="text-[11px] font-bold uppercase tracking-[0.06em] text-slate-400">
                                             Cross-Method Strategy Preview
@@ -821,7 +821,7 @@ export function SuggestPlan({ builder = false, goldenGateOptions, selection, seq
                                         Choose your target construct and optional source plasmids on the left, then click <strong>Suggest</strong> to rank scarless HiFi / Gibson assembly layouts with overlap Tm, repeat avoidance, and synthesis sizing.
                                     </p>
                                     <div className="grid gap-2 sm:grid-cols-3">
-                                        <div className="rounded-lg border border-[#24324a] bg-[#131f36] p-2.5">
+                                        <div className="rounded-lg border border-slate-700 bg-slate-900 p-2.5">
                                             <Chip tone="acc">Restriction-Ligation</Chip>
                                             <p className="mt-1.5 text-[11px] text-slate-400">Directional sticky ends with explicit 2-strand 5&prime;-P / rSAP seal checking.</p>
                                         </div>
@@ -829,7 +829,7 @@ export function SuggestPlan({ builder = false, goldenGateOptions, selection, seq
                                             <Chip tone="teal">HiFi / Gibson</Chip>
                                             <p className="mt-1.5 text-[11px] text-slate-300">Seamless homology overlaps via pydna / DNAWeaver with repeat-aware breakpoints.</p>
                                         </div>
-                                        <div className="rounded-lg border border-[#24324a] bg-[#131f36] p-2.5">
+                                        <div className="rounded-lg border border-slate-700 bg-slate-900 p-2.5">
                                             <Chip tone="plain">Golden Gate</Chip>
                                             <p className="mt-1.5 text-[11px] text-slate-400">Type IIS empirical overhang fidelity sets &amp; internal-site checks.</p>
                                         </div>
@@ -847,7 +847,7 @@ export function SuggestPlan({ builder = false, goldenGateOptions, selection, seq
                     {method === 'golden_gate' && (
                         <div className="space-y-3">
                             {target && (
-                                <details open className="min-w-0 space-y-2 rounded-xl border border-[#24324a] bg-[#0f172a] p-3.5">
+                                <details open className="min-w-0 space-y-2 rounded-xl border border-slate-700 bg-slate-950 p-3.5">
                                     <summary className="cursor-pointer font-semibold text-slate-200">Target sequence and cut positions</summary>
                                     <p className="text-slate-400">Select bases to place a cut at the selection end, or enter exact boundaries above. Recommendations do not alter the target. Edit cuts, then run again before using a plan.</p>
                                     <div aria-label="Target sequence cut editor" className="relative min-w-0 overflow-hidden rounded border border-slate-700" style={{ height: 320 }}>
@@ -872,7 +872,7 @@ export function SuggestPlan({ builder = false, goldenGateOptions, selection, seq
                                 </details>
                             )}
                             {goldenGate && (
-                                <div className="space-y-2 rounded-xl border border-[#24324a] bg-[#0f172a] p-3.5">
+                                <div className="space-y-2 rounded-xl border border-slate-700 bg-slate-950 p-3.5">
                                     <div className="text-[11px] font-bold uppercase tracking-[0.06em] text-slate-400">Enzyme screening &amp; diagnostics</div>
                                     <ul className="space-y-1 text-slate-400">{goldenGate.enzymes.map((e) => <li key={e.enzyme_id}>{e.name}: {e.status}{e.internal_sites != null ? ` · ${e.internal_sites} internal sites` : ''}{e.empirical === 'no empirical data' ? ' · no empirical data' : ''}</li>)}</ul>
                                     {goldenGate.diagnostics.map((d, i) => <p key={i} className="text-slate-500">{d}</p>)}

@@ -481,7 +481,7 @@ function MolBioWorkspaceInner() {
                             sequence={tabs.sequenceData.sequence}
                             sequenceType={tabs.sequenceData.sequenceType}
                             circular={tabs.sequenceData.circular}
-                            onOpenCloningStudio={() => tabs.setActivePanel('assembly')}
+                            onOpenCloningStudio={() => openPanelOrStudio('assembly')}
                         />
                     )}
 
