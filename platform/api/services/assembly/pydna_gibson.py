@@ -245,14 +245,27 @@ def _existing_homology(left: str, right: str) -> int:
     return 0
 
 
-def _site(sequence: str, annealing: str, *, reverse: bool, circular: bool) -> dict[str, int] | None:
+def _site(
+    sequence: str,
+    annealing: str,
+    *,
+    reverse: bool,
+    circular: bool,
+    expected: int | None = None,
+) -> dict[str, int] | None:
     sites = _resolve_primer_binding_sites_canonical(
         sequence, annealing, reverse, circular, "dna", len(annealing)
     )
     if not sites:
         return None
-    return {"start": sites[0].start, "end": sites[0].start + sites[0].anneal_length,
-            "strand": -1 if reverse else 1}
+    if expected is not None:
+        target_start = expected % len(sequence) if circular and sequence else expected
+        site = next((s for s in sites if s.start == target_start), sites[0])
+    else:
+        site = sites[0]
+    raw_end = site.start + site.anneal_length
+    end = raw_end % len(sequence) if circular and raw_end > len(sequence) else raw_end
+    return {"start": site.start, "end": end, "strand": -1 if reverse else 1}
 
 
 JUNCTION_DISTRIBUTIONS = ("split", "left", "right")
@@ -367,8 +380,8 @@ def _custom_plan(oriented, preparations, circular, overlap, specs=None):
             if gap:
                 if user and distribution in ("left", "right"):
                     raise AssemblyError(f"{where}: with linkers around a single fragment only 'split' is available")
-                fwd[a] = (eff[a] + gap)[-ov:]
-                rev[a] = reverse_complement(gap[:half])
+                fwd[a] = eff[a][-(ov // 2):] + gap
+                rev[a] = reverse_complement(gap + eff[a][:half])
                 distribution = "split"
             elif distribution == "left":
                 rev[a] = reverse_complement(eff[a][:ov])
@@ -423,17 +436,23 @@ def _custom_plan(oriented, preparations, circular, overlap, specs=None):
     return parts, eff, fwd, rev, junctions, info
 
 
-def _custom_product(parts, eff, junctions, circular):
+def _custom_product_with_offsets(parts, eff, junctions, circular) -> tuple[str, dict[int, int]]:
     first = parts[0]
     seq = eff[first]
+    offsets: dict[int, int] = {first: 0}
     by_pair = {(a, b): (gap, h) for a, b, gap, h in junctions}
     for prev, cur in zip(parts, parts[1:]):
         gap, h = by_pair[(prev, cur)]
+        offsets[cur] = len(seq) - h if h else len(seq) + len(gap)
         seq += eff[cur][h:] if h else gap + eff[cur]
     if circular:
         gap, h = by_pair[(parts[-1], first)]
         seq = seq[:-h] if h else seq + gap
-    return seq
+    return seq, offsets
+
+
+def _custom_product(parts, eff, junctions, circular):
+    return _custom_product_with_offsets(parts, eff, junctions, circular)[0]
 
 
 def _needs_custom_design(oriented, preparations, circular) -> bool:
@@ -464,8 +483,8 @@ def _custom_amplicons(oriented, preparations, circular, overlap, target_tm, min_
         entries[i] = (
             fwd[i] + core + reverse_complement(rev[i]), (f_full, f_anneal), (r_full, r_anneal),
         )
-    product = _custom_product(parts, eff, junctions, circular)
-    return parts, eff, entries, product, info
+    product, offsets = _custom_product_with_offsets(parts, eff, junctions, circular)
+    return parts, eff, entries, product, info, offsets
 
 
 def design_gibson(
@@ -543,9 +562,10 @@ def _design_gibson(
     entries: dict[int, tuple] = {}
     custom_product = ""
     parts = list(range(len(oriented)))
+    product_offsets: dict[int, int] = {}
     if custom:
         try:
-            parts, _eff, entries, custom_product, info = _custom_amplicons(
+            parts, _eff, entries, custom_product, info, product_offsets = _custom_amplicons(
                 oriented, preparations, circular, overlap, target_tm, min_anneal, specs
             )
         except AssemblyError:
@@ -559,6 +579,10 @@ def _design_gibson(
             i: (entries[i][0] if i in entries else oriented[i].sequence) for i in parts
         }
     else:
+        cursor = 0
+        for idx, fragment in enumerate(oriented):
+            product_offsets[idx] = cursor
+            cursor += len(fragment.sequence)
         try:
             pydna_inputs = []
             for fragment, preparation in zip(oriented, preparations):
@@ -634,8 +658,16 @@ def _design_gibson(
             forward.warnings.extend(pair_qc.warnings)
             reverse.warnings.extend(pair_qc.warnings)
             core = effective_sequence(source)[0]
-            for primer, reverse_flag in ((forward, False), (reverse, True)):
-                primer.template_site = _site(core, primer.annealing_sequence, reverse=reverse_flag, circular=False)
+            forward.template_site = _site(
+                core, forward.annealing_sequence, reverse=False, circular=False, expected=0
+            )
+            reverse.template_site = _site(
+                core,
+                reverse.annealing_sequence,
+                reverse=True,
+                circular=False,
+                expected=len(core) - len(reverse.annealing_sequence),
+            )
             primers.extend((forward, reverse))
             primer_ids = [forward.id, reverse.id]
             for primer in (forward, reverse):
@@ -694,10 +726,29 @@ def _design_gibson(
             "Designed fragments did not reconstruct the intended ordered product"
         )
 
+    frag_index_by_id = {fragment.id: idx for idx, fragment in enumerate(oriented)}
+    core_len_by_id = {
+        fragment.id: len(effective_sequence(fragment)[0]) for fragment in oriented
+    }
     for primer in primers:
+        frag_idx = frag_index_by_id.get(primer.fragment_id)
+        expected_start: int | None = None
+        if frag_idx is not None and frag_idx in product_offsets:
+            frag_offset = product_offsets[frag_idx]
+            if primer.direction == "reverse":
+                expected_start = (
+                    frag_offset
+                    + core_len_by_id[primer.fragment_id]
+                    - len(primer.annealing_sequence)
+                )
+            else:
+                expected_start = frag_offset
         primer.product_site = _site(
-            intended_sequence, primer.annealing_sequence,
-            reverse=primer.direction == "reverse", circular=circular,
+            intended_sequence,
+            primer.annealing_sequence,
+            reverse=primer.direction == "reverse",
+            circular=circular,
+            expected=expected_start,
         )
     source_provenance = _source_provenance(supplied, preparations)
     for item, original, designed in zip(source_provenance, supplied, oriented):
@@ -708,7 +759,7 @@ def _design_gibson(
         mode="gibson",
         sequence=intended_sequence,
         circular=circular,
-        fragments=supplied,
+        fragments=oriented,
         junctions=validated.junctions,
         warnings=list(dict.fromkeys(warnings + validated.warnings)),
         validation_notes=[

@@ -1,14 +1,15 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { useQuery } from '@tanstack/react-query';
 import {
     fetchRnaStructureOptions,
     foldRnaStructure,
     partitionRnaStructure,
-    type RnaStructureOptionsResponse,
     type RnaStructureResult,
     type RnaStructureSettings,
 } from '../../../lib/api';
 import type { AnalysisTrack, SequenceData } from '../types';
 import type { RnaStructureDisplayMode } from '../RnaStructureViewer';
+import { useInputOwnership } from './useInputOwnership';
 
 interface RnaStructurePanelProps {
     sequenceData: SequenceData;
@@ -71,7 +72,7 @@ function parseTrackValues(
         .map((line) => line.trim())
         .filter((line) => line && !line.startsWith('#'));
     if (lines.length === 0) {
-        throw new Error('Track input does not contain unknown data rows');
+        throw new Error('Track input does not contain any data rows');
     }
 
     const firstColumns = lines[0].split(/[\t,\s]+/).filter(Boolean);
@@ -130,7 +131,13 @@ export function RnaStructurePanel({
     onSelectedTrackChange,
     onAnalysisTracksChange,
 }: RnaStructurePanelProps) {
-    const [options, setOptions] = useState<RnaStructureOptionsResponse | null>(null);
+    const optionsQuery = useQuery({
+        queryKey: ['molbio-rna-structure-options'],
+        queryFn: async () => (await fetchRnaStructureOptions()).data,
+        staleTime: 300_000,
+        refetchOnWindowFocus: false,
+    });
+    const options = optionsQuery.data ?? null;
     const [settings, setSettings] = useState<RnaStructureSettings | null>(null);
     const [loading, setLoading] = useState(false);
     const [error, setError] = useState<string | null>(null);
@@ -145,25 +152,32 @@ export function RnaStructurePanel({
     const analysisTracks = useMemo(() => sequenceData.analysisTracks || [], [sequenceData.analysisTracks]);
 
     useEffect(() => {
-        let cancelled = false;
+        if (options?.defaults) {
+            setSettings((current) => current ?? options.defaults);
+        }
+    }, [options?.defaults]);
 
-        const loadOptions = async () => {
-            try {
-                const response = await fetchRnaStructureOptions();
-                if (cancelled) return;
-                setOptions(response.data);
-                setSettings((current) => current ?? response.data.defaults);
-            } catch (loadError) {
-                if (cancelled) return;
-                setError(loadError instanceof Error ? loadError.message : 'Failed to load RNA structure options');
-            }
-        };
+    useEffect(() => {
+        if (optionsQuery.error) {
+            setError(optionsQuery.error instanceof Error ? optionsQuery.error.message : 'Failed to load RNA structure options');
+        }
+    }, [optionsQuery.error]);
 
-        loadOptions();
+    const analysisAbortRef = useRef<AbortController | null>(null);
+    const analysisOwner = useInputOwnership([
+        sequenceData.sequence,
+        sequenceData.circular,
+        sequenceData.name,
+        settings,
+        useSelectedTrackForGuidance,
+        selectedTrackId,
+    ]);
+    useEffect(() => {
+        setLoading(false);
         return () => {
-            cancelled = true;
+            analysisAbortRef.current?.abort();
         };
-    }, []);
+    }, [analysisOwner.token]);
 
     useEffect(() => {
         if (selectedTrackId && analysisTracks.some((track) => track.id === selectedTrackId)) {
@@ -216,6 +230,9 @@ export function RnaStructurePanel({
 
     const runAnalysis = async (mode: 'fold' | 'partition' | 'mfe') => {
         if (!activeSettings) return;
+        analysisAbortRef.current?.abort();
+        const controller = new AbortController();
+        analysisAbortRef.current = controller;
         setLoading(true);
         setError(null);
 
@@ -238,6 +255,7 @@ export function RnaStructurePanel({
                     ...requestPayload,
                     include_partition: mode !== 'mfe',
                 });
+            if (controller.signal.aborted || !analysisOwner.isCurrent()) return;
             onStructureResultChange(response.data);
             if (mode === 'partition' || mode === 'fold') {
                 onDisplayModeChange(response.data.partition ? 'probability' : 'mfe');
@@ -245,20 +263,31 @@ export function RnaStructurePanel({
                 onDisplayModeChange('mfe');
             }
         } catch (analysisError) {
+            if (controller.signal.aborted || !analysisOwner.isCurrent()) return;
             setError(
                 analysisError instanceof Error
                     ? analysisError.message
                     : 'RNA structure analysis failed',
             );
         } finally {
-            setLoading(false);
+            if (!controller.signal.aborted && analysisOwner.isCurrent()) {
+                setLoading(false);
+            }
         }
     };
 
     const handleImportTrack = () => {
         try {
             const { values, sourceFormat } = parseTrackValues(trackRawInput, sequenceData.sequence.length);
-            const numericValues = values.filter((value): value is number => typeof value === 'number' && Number.isFinite(value));
+            let minVal: number | undefined;
+            let maxVal: number | undefined;
+            for (let i = 0; i < values.length; i += 1) {
+                const value = values[i];
+                if (typeof value === 'number' && Number.isFinite(value)) {
+                    if (minVal === undefined || value < minVal) minVal = value;
+                    if (maxVal === undefined || value > maxVal) maxVal = value;
+                }
+            }
             const nextTrack: AnalysisTrack = {
                 id: `track_${Date.now().toString(36)}`,
                 name: trackName.trim() || `${trackKind[0].toUpperCase()}${trackKind.slice(1)} track`,
@@ -270,8 +299,8 @@ export function RnaStructurePanel({
                 sourceUrl: trackSourceUrl.trim() || undefined,
                 normalization: trackNormalization.trim() || undefined,
                 values,
-                minValue: numericValues.length ? Math.min(...numericValues) : undefined,
-                maxValue: numericValues.length ? Math.max(...numericValues) : undefined,
+                minValue: minVal,
+                maxValue: maxVal,
                 createdAt: new Date().toISOString(),
             };
             const updatedTracks = [...analysisTracks, nextTrack];

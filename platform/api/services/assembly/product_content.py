@@ -191,7 +191,7 @@ def pcr_product_content(template_features: Sequence[dict[str, Any]] | None, temp
         _primer_entry(amplicon, key="pcr-forward", name="Forward primer", full=forward, annealing=f_anneal,
                       tail=forward[:f_over], reverse=False, expected=f_over, tm=forward_tm, settings=tm_settings),
         _primer_entry(amplicon, key="pcr-reverse", name="Reverse primer", full=reverse, annealing=r_anneal,
-                      tail=reverse[:r_over], reverse=True, expected=len(amplicon) - len(r_anneal), tm=reverse_tm,
+                      tail=reverse[:r_over], reverse=True, expected=len(amplicon) - r_over - len(r_anneal), tm=reverse_tm,
                       settings=tm_settings),
     ]
     return features, primers

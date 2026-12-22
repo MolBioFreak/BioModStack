@@ -118,6 +118,15 @@ export function useSequenceViewerController(
     const [circularCentralIndex, setCircularCentralIndex] = useState(0);
     const [viewerSize, setViewerSize] = useState({ width: 0, height: 0 });
     const [nickingLabelOffsets, setNickingLabelOffsets] = useState<Record<string, { x: number; y: number }>>({});
+    const nickingLabelOffsetsRef = useRef(nickingLabelOffsets);
+    nickingLabelOffsetsRef.current = nickingLabelOffsets;
+    const sequenceEditCounterRef = useRef(0);
+    const previousDisplaySequenceRef = useRef(displaySequence);
+    if (previousDisplaySequenceRef.current !== displaySequence) {
+        previousDisplaySequenceRef.current = displaySequence;
+        sequenceEditCounterRef.current += 1;
+    }
+    const sequenceEditCounter = sequenceEditCounterRef.current;
     const activePaletteColors = useSequencePalette(colorPalette) as Record<string, string>;
 
     const displayHighlightedRegions = useMemo(() => {
@@ -155,8 +164,8 @@ export function useSequenceViewerController(
         const tail = displaySequence.slice(-24);
         const topology = sequenceData.circular ? 'circular' : 'linear';
         const viewerStrand = `${sourceDisplayStrand}->${resolvedDisplayStrand}`;
-        return `${sequenceData.name}:${sequenceData.sequenceType}:${sequenceData.moleculeLabel || ''}:${topology}:${viewerStrand}:${displaySequence.length}:${head}:${tail}:${resolvedViewerMode}:${colorPalette}`;
-    }, [colorPalette, displaySequence, resolvedDisplayStrand, resolvedViewerMode, sequenceData.circular, sequenceData.moleculeLabel, sequenceData.name, sequenceData.sequenceType, sourceDisplayStrand]);
+        return `${sequenceData.name}:${sequenceData.sequenceType}:${sequenceData.moleculeLabel || ''}:${topology}:${viewerStrand}:${displaySequence.length}:${sequenceEditCounter}:${head}:${tail}:${resolvedViewerMode}:${colorPalette}`;
+    }, [colorPalette, displaySequence, resolvedDisplayStrand, resolvedViewerMode, sequenceData.circular, sequenceData.moleculeLabel, sequenceData.name, sequenceData.sequenceType, sequenceEditCounter, sourceDisplayStrand]);
 
     const showTouchRotationControls = touchBridgeEnabled && sequenceData.circular && resolvedViewerMode !== 'linear';
     const nickingMapMarkers = useMemo(() => (
@@ -189,11 +198,13 @@ export function useSequenceViewerController(
     useEffect(() => {
         const viewer = viewerRef.current;
         const overlay = nickingOverlayRef.current;
+        const priorOffsets = nickingLabelOffsetsRef.current;
         if (!viewer || !overlay || nickingMapMarkers.length === 0 || sequenceLength === 0 || resolvedViewerMode === 'linear') {
-            if (Object.keys(nickingLabelOffsets).length > 0) setNickingLabelOffsets({});
+            if (Object.keys(priorOffsets).length > 0) setNickingLabelOffsets({});
             return undefined;
         }
         const frame = window.requestAnimationFrame(() => {
+            const latestPriorOffsets = nickingLabelOffsetsRef.current;
             const viewerBounds = viewer.getBoundingClientRect();
             const obstacles: LabelRectangle[] = [...viewer.querySelectorAll<SVGTextElement>('svg text')]
                 .filter((text) => !overlay.contains(text))
@@ -207,7 +218,7 @@ export function useSequenceViewerController(
                 const marker = nickingMapMarkers[markerIndex];
                 const text = group.querySelector<SVGTextElement>('text');
                 if (!key || !marker || !text) return;
-                const currentOffset = nickingLabelOffsets[key] || { x: 0, y: 0 };
+                const currentOffset = latestPriorOffsets[key] || { x: 0, y: 0 };
                 const bounds = text.getBoundingClientRect();
                 const label = { x: bounds.x - viewerBounds.x - currentOffset.x, y: bounds.y - viewerBounds.y - currentOffset.y, width: bounds.width, height: bounds.height };
                 const radians = ((marker.start - circularCentralIndex) / sequenceLength) * Math.PI * 2 - Math.PI / 2;
@@ -226,12 +237,12 @@ export function useSequenceViewerController(
                 obstacles.push({ ...label, x: label.x + offset.x, y: label.y + offset.y });
             });
             const keys = Object.keys(nextOffsets);
-            const unchanged = keys.length === Object.keys(nickingLabelOffsets).length
-                && keys.every((key) => nextOffsets[key].x === nickingLabelOffsets[key]?.x && nextOffsets[key].y === nickingLabelOffsets[key]?.y);
+            const unchanged = keys.length === Object.keys(latestPriorOffsets).length
+                && keys.every((key) => nextOffsets[key].x === latestPriorOffsets[key]?.x && nextOffsets[key].y === latestPriorOffsets[key]?.y);
             if (!unchanged) setNickingLabelOffsets(nextOffsets);
         });
         return () => window.cancelAnimationFrame(frame);
-    }, [circularCentralIndex, nickingLabelOffsets, nickingMapMarkers, nickingOverlayRef, resolvedViewerMode, sequenceLength, viewerRef, viewerSize]);
+    }, [circularCentralIndex, nickingMapMarkers, nickingOverlayRef, resolvedViewerMode, sequenceLength, viewerRef, viewerSize]);
 
     useEffect(() => { setCircularCentralIndex(0); }, [viewerSequenceKey]);
 

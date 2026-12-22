@@ -4,6 +4,13 @@ import type { PrimerTmOptionsResponse } from '../../../../lib/api';
 import { PrimerTmSettingsPanel } from '../../PrimerTmSettingsPanel';
 import { Text, Num, Check, Choice, RegionFields, RegionList, Indices } from './Fields';
 
+const TOP_TYPE_IIS_ENZYMES = [
+  { key: 'bsai', preferredIds: ['BsaI-HFv2', 'BsaI'], fallbackLabel: 'BsaI', aliasHint: 'BsaI-HFv2', motif: 'GGTCTC (1/5)', overhangLength: 4 },
+  { key: 'bsmbi', preferredIds: ['BsmBI-v2', 'BsmBI'], fallbackLabel: 'BsmBI', aliasHint: 'BsmBI-v2', motif: 'CGTCTC (1/5)', overhangLength: 4 },
+  { key: 'bbsi', preferredIds: ['BbsI-HF', 'BbsI'], fallbackLabel: 'BbsI', aliasHint: 'BbsI-HF', motif: 'GAAGAC (2/6)', overhangLength: 4 },
+  { key: 'sapi', preferredIds: ['SapI'], fallbackLabel: 'SapI', aliasHint: 'SapI', motif: 'GCTCTTC (1/4)', overhangLength: 3 },
+] as const;
+
 function EndFields({ label, value, onChange }: { label: string; value: FragmentEnd; onChange: (v: FragmentEnd) => void }) {
   return <fieldset><legend>{label}: physical protruding strand 5′→3′</legend><Choice label={`${label} type`} value={value.type} values={['blunt', 'sticky_5', 'sticky_3']} onChange={type => onChange({ ...value, type })} /><Text label={`${label} overhang`} value={value.overhang} onChange={overhang => onChange({ ...value, overhang })} /><Text label={`${label} label`} value={value.label ?? ''} onChange={label => onChange({ ...value, label: label || null })} /><Choice label={`${label} protruding strand`} value={value.protruding_strand ?? ''} values={['', 'top', 'bottom']} onChange={v => onChange({ ...value, protruding_strand: v || null })} /></fieldset>;
 }
@@ -38,7 +45,57 @@ export function GoldenGatePartsEditor({ value, onChange, sourceChoices, preparat
   const move = (i: number, delta: number) => { const parts = [...value.parts]; const j = i + delta; if (j < 0 || j >= parts.length) return; [parts[i], parts[j]] = [parts[j], parts[i]]; onChange({ ...value, parts }); };
   return <section aria-label="Raw parts design" className="space-y-4">
     <p>Explicit raw preparation · {value.schema_version}. Existing manual/prepared assembly remains a separate mode. No automatic design or source save.</p>
-    <label>Catalog enzyme<select aria-label="Catalog enzyme" value={value.enzyme.enzyme_id} onChange={e => { const binding = enzymeChoices.find(x => x.enzyme_id === e.target.value); if (binding) onChange({ ...value, enzyme: { ...binding } }); }}><option value={value.enzyme.enzyme_id}>{value.enzyme.enzyme_id}</option>{enzymeChoices.filter(e => e.enzyme_id !== value.enzyme.enzyme_id).map(e => <option key={e.enzyme_id}>{e.enzyme_id}</option>)}</select></label><p>Catalog: {value.enzyme.catalog_id} · {value.enzyme.catalog_sha256}</p>
+    <div className="space-y-2">
+      <div
+        role="group"
+        aria-label="Quick Type IIS enzyme selection"
+        data-gg-enzyme-cards="true"
+        className="grid grid-cols-2 gap-2 sm:grid-cols-4"
+      >
+        {TOP_TYPE_IIS_ENZYMES.map((card) => {
+          const matchedBinding = card.preferredIds
+            .map((candidateId) => enzymeChoices.find((choice) => choice.enzyme_id.toLowerCase() === candidateId.toLowerCase()))
+            .find((binding): binding is GoldenGateDesignRequest['enzyme'] => Boolean(binding));
+          const displayName = matchedBinding?.enzyme_id ?? card.fallbackLabel;
+          const isSelected = Boolean(
+            value.enzyme.enzyme_id
+            && card.preferredIds.some((candidateId) => candidateId.toLowerCase() === value.enzyme.enzyme_id.toLowerCase()),
+          );
+          const showAlias = card.aliasHint.toLowerCase() !== displayName.toLowerCase();
+          return (
+            <button
+              key={card.key}
+              type="button"
+              disabled={!matchedBinding}
+              aria-pressed={isSelected}
+              data-gg-enzyme-card={displayName}
+              onClick={() => {
+                if (matchedBinding) onChange({ ...value, enzyme: { ...matchedBinding } });
+              }}
+              title={matchedBinding ? `Select ${displayName} (${card.motif}, ${card.overhangLength} nt overhang)` : `${displayName} is not in the loaded enzyme catalog`}
+              className={`flex flex-col items-start rounded-lg border px-2.5 py-2 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
+                isSelected
+                  ? 'border-indigo-400 bg-indigo-500/20 text-indigo-100 shadow-sm'
+                  : 'border-slate-700 bg-slate-900/60 text-slate-200 hover:border-slate-500 hover:bg-slate-800/80'
+              }`}
+            >
+              <div className="flex w-full items-center justify-between gap-1">
+                <span className="text-xs font-semibold">{displayName}</span>
+                <span className="rounded bg-slate-950/60 px-1.5 py-0.5 font-mono text-[10px] text-cyan-300">
+                  {card.overhangLength} nt
+                </span>
+              </div>
+              <span className="mt-1 font-mono text-[11px] text-slate-300">{card.motif}</span>
+              {showAlias && (
+                <span className="mt-0.5 text-[10px] text-slate-400">{card.aliasHint}</span>
+              )}
+            </button>
+          );
+        })}
+      </div>
+      <label>Catalog enzyme<select aria-label="Catalog enzyme" value={value.enzyme.enzyme_id} onChange={e => { const binding = enzymeChoices.find(x => x.enzyme_id === e.target.value); if (binding) onChange({ ...value, enzyme: { ...binding } }); }}><option value={value.enzyme.enzyme_id}>{value.enzyme.enzyme_id}</option>{enzymeChoices.filter(e => e.enzyme_id !== value.enzyme.enzyme_id).map(e => <option key={e.enzyme_id}>{e.enzyme_id}</option>)}</select></label>
+      <p>Catalog: {value.enzyme.catalog_id} · {value.enzyme.catalog_sha256}</p>
+    </div>
     {!targetOnly && <><Choice label="Product topology" value={value.target.topology} values={['linear', 'circular']} onChange={topology => onChange({ ...value, target: { ...value.target, topology } })} /><Num label="Product display origin (bp)" integer min={0} value={value.target.display_origin} onChange={v => onChange({ ...value, target: { ...value.target, display_origin: v ?? NaN } })} /><Text label="Exact target DNA (optional)" multiline value={value.target.exact_sequence ?? ''} onChange={v => onChange({ ...value, target: { ...value.target, exact_sequence: v || null } })} /></>}
     <h3>Source material</h3>
     {value.sources.map((s, i) => <fieldset key={s.id} className="border border-slate-600 p-3"><legend>{s.id}</legend>{s.source.kind === 'molecular_revision' ? <p>Immutable revision: {s.source.revision_id}. Material and annotations are resolved by the native owner; not an editable sequence projection.</p> : <>

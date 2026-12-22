@@ -31,6 +31,7 @@ interface UseRestrictionAuthorityArgs {
     isMobileMolBio: boolean;
     mobileSurface: MolBioMobileSurface;
     isToolPanelCollapsed: boolean;
+    studioDigestOpen?: boolean;
 }
 
 export function useRestrictionAuthority({
@@ -44,6 +45,7 @@ export function useRestrictionAuthority({
     isMobileMolBio,
     mobileSurface,
     isToolPanelCollapsed,
+    studioDigestOpen = false,
 }: UseRestrictionAuthorityArgs) {
     const queryClient = useQueryClient();
     const [selectedEnzymes, setSelectedEnzymes] = useState<string[]>([...DEFAULT_MAPPED_ENZYMES]);
@@ -297,7 +299,7 @@ export function useRestrictionAuthority({
 
     const restrictionConsumerVisible = (Boolean(restrictionSource) && cutsitesVisible) || (isMobileMolBio
         ? mobileSurface === 'digest'
-        : !isToolPanelCollapsed && activePanel === 'digest');
+        : studioDigestOpen || (!isToolPanelCollapsed && activePanel === 'digest'));
 
     useEffect(() => {
         if (!restrictionConsumerVisible) return;

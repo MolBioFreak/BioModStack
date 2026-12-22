@@ -244,7 +244,7 @@ def apply_mutations(sequence: str, mutations: List[Dict]) -> str:
     sequence_type = "rna" if "U" in seq and "T" not in seq else "dna"
     for mut in mutations:
         pos = mut.get("pos")
-        if not isinstance(pos, int) or pos < 1 or pos > len(seq):
+        if isinstance(pos, bool) or not isinstance(pos, int) or pos < 1 or pos > len(seq):
             raise ValueError(f"Invalid mutation position: {pos}")
         idx = pos - 1
         from_base = mut.get("from")

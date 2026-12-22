@@ -672,14 +672,34 @@ export function isValidNucleotideSequence(sequence: string): boolean {
     ).length === 0;
 }
 
-export function calculateGcPercent(sequence: string): number {
+export const IUPAC_GC_WEIGHTS: Readonly<Record<string, number>> = {
+    A: 0,
+    T: 0,
+    U: 0,
+    C: 1,
+    G: 1,
+    S: 1,
+    W: 0,
+    R: 0.5,
+    Y: 0.5,
+    K: 0.5,
+    M: 0.5,
+    N: 0.5,
+    B: 2 / 3,
+    V: 2 / 3,
+    D: 1 / 3,
+    H: 1 / 3,
+};
+
+export function calculateGcPercentPrecise(sequence: string): number {
     const compact = cleanNucleotideSequence(sequence);
     if (!compact) return 0;
-    const weight: Record<string, number> = { A: 0, T: 0, U: 0, C: 1, G: 1, S: 1, W: 0,
-        R: 0.5, Y: 0.5, K: 0.5, M: 0.5, N: 0.5, B: 2 / 3, V: 2 / 3, D: 1 / 3, H: 1 / 3 };
-    const gc = [...compact].reduce((sum, base) => sum + (weight[base] ?? 0), 0);
-    return Math.round((gc / compact.length) * 100);
+    const gc = [...compact].reduce((sum, base) => sum + (IUPAC_GC_WEIGHTS[base] ?? 0), 0);
+    return (gc / compact.length) * 100;
+}
 
+export function calculateGcPercent(sequence: string): number {
+    return Math.round(calculateGcPercentPrecise(sequence));
 }
 
 export function sequenceUnitLabel(sequenceType: SequenceType): 'bp' | 'nt' {

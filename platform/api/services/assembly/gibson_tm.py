@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from pydna.tm import tm_default
 
+from .common import reverse_complement
+
 TM_MODEL = (
     "pydna tm_default: Biopython Tm_NN, DNA_NN4 (SantaLucia & Hicks 2004), "
     "Owczarzy 2008 salt correction"
@@ -41,10 +43,14 @@ def gc_percent(sequence: str) -> float:
 
 def _extra_copies(overlap: str, product: str, circular: bool, limit: int = 3) -> int:
     haystack = product + product[: len(overlap) - 1] if circular else product
-    found, start = 0, haystack.find(overlap)
-    while start != -1 and found <= limit:
-        found += 1
-        start = haystack.find(overlap, start + 1)
+    rc = reverse_complement(overlap)
+    needles = (overlap,) if rc == overlap else (overlap, rc)
+    found = 0
+    for needle in needles:
+        start = haystack.find(needle)
+        while start != -1 and found <= limit:
+            found += 1
+            start = haystack.find(needle, start + 1)
     return max(0, found - 1)
 
 

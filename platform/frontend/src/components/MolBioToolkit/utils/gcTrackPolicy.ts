@@ -1,3 +1,5 @@
+import { IUPAC_GC_WEIGHTS } from './nucleotides';
+
 export type SequenceDiagnosticMetric =
     | 'gc'
     | 'restriction_density'
@@ -163,30 +165,32 @@ export function buildWindowsForRanges(
 }
 
 export interface BasePrefixSums {
-    gc: Int32Array;
+    gc: Float64Array;
+    valid: Int32Array;
     canonical: Int32Array;
     ambiguous: Int32Array;
 }
 
 export function buildBasePrefixSums(normalizedSequence: string): BasePrefixSums {
     const n = normalizedSequence.length;
-    const gc = new Int32Array(n + 1);
+    const gc = new Float64Array(n + 1);
+    const valid = new Int32Array(n + 1);
     const canonical = new Int32Array(n + 1);
     const ambiguous = new Int32Array(n + 1);
     for (let i = 0; i < n; i += 1) {
-        const ch = normalizedSequence.charCodeAt(i);
-        const isGC = ch === 71 || ch === 67; // G or C
-        const isAT = ch === 65 || ch === 84; // A or T
-        const isCanon = isGC || isAT;
-        gc[i + 1] = gc[i] + (isGC ? 1 : 0);
+        const base = normalizedSequence[i].toUpperCase();
+        const isCanon = base === 'A' || base === 'C' || base === 'G' || base === 'T' || base === 'U';
+        const weight = IUPAC_GC_WEIGHTS[base];
+        gc[i + 1] = gc[i] + (weight ?? 0);
+        valid[i + 1] = valid[i] + (weight !== undefined ? 1 : 0);
         canonical[i + 1] = canonical[i] + (isCanon ? 1 : 0);
         ambiguous[i + 1] = ambiguous[i] + (isCanon ? 0 : 1);
     }
-    return { gc, canonical, ambiguous };
+    return { gc, valid, canonical, ambiguous };
 }
 
 export function windowGcFromPrefix(sums: BasePrefixSums, start: number, end: number): number {
-    const total = sums.canonical[end] - sums.canonical[start];
+    const total = sums.valid[end] - sums.valid[start];
     if (total <= 0) return 0;
     return ((sums.gc[end] - sums.gc[start]) / total) * 100;
 }

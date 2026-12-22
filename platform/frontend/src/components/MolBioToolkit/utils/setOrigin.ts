@@ -120,9 +120,18 @@ function transformPrimer<P extends OriginPrimer>(primer: P, shift: number, n: nu
         strand = strand === 1 ? -1 : 1;
     }
     sites.sort((a, b) => a.start - b.start);
+    const merged: Array<Seg & { strand: Strand }> = [];
+    for (const site of sites) {
+        const prev = merged[merged.length - 1];
+        if (prev && prev.end === site.start && prev.strand === site.strand) {
+            prev.end = site.end;
+        } else {
+            merged.push({ ...site });
+        }
+    }
     // Primer sites are ordered from the site start: [start, n) first, then [0, end).
-    if (sites.length > 1 && sites[0].start === 0 && sites[sites.length - 1].end === n) sites.unshift(sites.pop()!);
-    return { ...primer, strand, sites, start: sites[0].start, end: sites[sites.length - 1].end };
+    if (merged.length > 1 && merged[0].start === 0 && merged[merged.length - 1].end === n) merged.unshift(merged.pop()!);
+    return { ...primer, strand, sites: merged, start: merged[0].start, end: merged[merged.length - 1].end };
 }
 
 /**

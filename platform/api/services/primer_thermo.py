@@ -139,6 +139,10 @@ class PrimerThermoError(ValueError):
     pass
 
 
+class PrimerThermoTimeoutError(RuntimeError):
+    """Raised when the isolated primer thermodynamics worker exceeds its timeout."""
+
+
 def monovalent_equivalent_mM(settings: PrimerThermoSettings) -> float:
     """Monovalent-equivalent salt (mM): Na + K + Tris/2 + 120*sqrt(Mg - dNTP)."""
     free_mg = max(settings.mg_mM - settings.dntps_mM, 0.0)
@@ -189,6 +193,16 @@ def analyze_primer_thermo(request: PrimerThermoRequest) -> PrimerThermoResponse:
             entry.warnings.append(f"not analyzed: {exc}")
         entries.append(entry)
 
+    if not sequences:
+        return PrimerThermoResponse(
+            engine_version="not_invoked",
+            temperature_c=request.settings.temperature_c,
+            monovalent_equivalent_mM=round(salt_m * 1000.0, 1),
+            salt_note=salt_note,
+            primers=entries,
+            pairs=[],
+        )
+
     pair_keys = [
         (str(p.left), str(p.right))
         for p in request.pairs
@@ -201,14 +215,19 @@ def analyze_primer_thermo(request: PrimerThermoRequest) -> PrimerThermoResponse:
         "sequences": sequences,
         "pairs": pair_keys,
     }
-    proc = subprocess.run(
-        [sys.executable, "-I", str(WORKER)],
-        input=json.dumps(payload),
-        capture_output=True,
-        text=True,
-        timeout=60,
-        check=False,
-    )
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-I", str(WORKER)],
+            input=json.dumps(payload),
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise PrimerThermoTimeoutError(
+            f"primer thermodynamics worker timed out after {exc.timeout}s"
+        ) from exc
     if proc.returncode != 0:
         raise RuntimeError("primer thermodynamics worker failed: " + proc.stderr.strip()[-400:])
     raw = json.loads(proc.stdout)

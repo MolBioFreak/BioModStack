@@ -6,6 +6,7 @@ export type MolBioActivePanel =
     | 'digest'
     | 'pcr'
     | 'primers'
+    | 'sdm'
     | 'rna'
     | 'features'
     | 'edit'

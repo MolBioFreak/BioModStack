@@ -30,8 +30,154 @@ export function GoldenGateDesignResults({ result: r, selectedSolutionId, onSelec
     <Reveal label="source screens and intermediates">{() => <>{r.source_screens.map(s => <section key={s.source_material_id}><h4>{s.source_material_id}</h4><Messages values={s.warnings} />{s.occurrences.map(o => <p key={o.occurrence_id}>{o.canonical_name} {o.site_start}–{o.site_end_unwrapped}: {o.orientation}, {o.certainty}{o.wraps_origin ? ', wraps' : ''}</p>)}</section>)}{r.materials.map(m => <section key={m.id}><h4>{m.id}: {m.stage} / {m.transformation}</h4><p>Parent {m.parent_id ?? 'source'} · {m.topology}</p><textarea aria-label={`${m.id} material DNA`} readOnly value={m.sequence} /><Features features={m.features} /></section>)}</>}</Reveal>
   </section>;
 }
+function fidelityProbabilityCellClass(probability: number | null): string {
+  if (probability === null) return 'bg-slate-800/60 text-slate-400';
+  if (probability >= 0.95) return 'bg-emerald-600/45 text-emerald-50 font-semibold';
+  if (probability >= 0.85) return 'bg-emerald-500/30 text-emerald-100 font-medium';
+  if (probability >= 0.65) return 'bg-amber-500/25 text-amber-100 font-medium';
+  return 'bg-rose-500/35 text-rose-100 font-semibold';
+}
+
+function fidelityMatrixCellStyle(
+  observations: number,
+  watsonCrick: boolean,
+  rowTotal: number,
+): { className: string; kind: 'diagonal' | 'off-diagonal'; intensity: 'high' | 'medium' | 'low' | 'zero' } {
+  const ratio = rowTotal > 0 ? observations / rowTotal : 0;
+  if (watsonCrick) {
+    if (observations === 0) {
+      return { className: 'border-rose-500/50 bg-rose-500/35 text-rose-100 font-semibold', kind: 'diagonal', intensity: 'zero' };
+    }
+    if (ratio >= 0.9) {
+      return { className: 'border-emerald-400/50 bg-emerald-600/50 text-emerald-50 font-semibold', kind: 'diagonal', intensity: 'high' };
+    }
+    if (ratio >= 0.7) {
+      return { className: 'border-emerald-500/45 bg-emerald-500/35 text-emerald-100 font-medium', kind: 'diagonal', intensity: 'medium' };
+    }
+    return { className: 'border-emerald-500/35 bg-emerald-500/20 text-emerald-200', kind: 'diagonal', intensity: 'low' };
+  }
+  if (observations === 0) {
+    return { className: 'border-slate-800 bg-slate-900/60 text-slate-500', kind: 'off-diagonal', intensity: 'zero' };
+  }
+  if (ratio >= 0.05 || observations >= 50) {
+    return { className: 'border-rose-400/55 bg-rose-500/35 text-rose-100 font-semibold', kind: 'off-diagonal', intensity: 'high' };
+  }
+  return { className: 'border-amber-400/45 bg-amber-500/25 text-amber-100', kind: 'off-diagonal', intensity: 'medium' };
+}
+
+function PryorFidelityHeatmap({
+  observations,
+}: {
+  observations: NonNullable<FidelityResult['pair_observations']>;
+}) {
+  if (!observations.length) return null;
+  const rows: string[] = [];
+  const rowSet = new Set<string>();
+  const wcPartner = new Map<string, string>();
+  const rowTotals = new Map<string, number>();
+  const lookup = new Map<string, { observations: number; watson_crick: boolean }>();
+
+  for (const item of observations) {
+    if (!rowSet.has(item.a)) {
+      rowSet.add(item.a);
+      rows.push(item.a);
+    }
+    if (item.watson_crick && !wcPartner.has(item.a)) {
+      wcPartner.set(item.a, item.b);
+    }
+    rowTotals.set(item.a, (rowTotals.get(item.a) ?? 0) + item.observations);
+    lookup.set(`${item.a}\u0000${item.b}`, { observations: item.observations, watson_crick: item.watson_crick });
+  }
+
+  // Order columns so cognate Watson-Crick pairs lie along the main diagonal.
+  const cols: string[] = [];
+  const colSet = new Set<string>();
+  for (const row of rows) {
+    const partner = wcPartner.get(row);
+    if (partner && !colSet.has(partner)) {
+      colSet.add(partner);
+      cols.push(partner);
+    }
+  }
+  for (const item of observations) {
+    if (!colSet.has(item.b)) {
+      colSet.add(item.b);
+      cols.push(item.b);
+    }
+  }
+
+  return (
+    <div data-gg-fidelity-matrix="true" className="my-2 space-y-1.5 rounded-lg border border-slate-700/80 bg-slate-950/60 p-2.5">
+      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+        <span className="font-medium text-slate-200">Pryor 2020 Ligation Fidelity Matrix</span>
+        <div className="flex items-center gap-2.5 text-[11px] text-slate-400">
+          <span className="inline-flex items-center gap-1">
+            <span className="inline-block h-2 w-2 rounded-sm bg-emerald-500/75" />
+            Watson–Crick diagonal
+          </span>
+          <span className="inline-flex items-center gap-1">
+            <span className="inline-block h-2 w-2 rounded-sm bg-amber-500/75" />
+            Mild cross-talk
+          </span>
+          <span className="inline-flex items-center gap-1">
+            <span className="inline-block h-2 w-2 rounded-sm bg-rose-500/75" />
+            High cross-talk
+          </span>
+        </div>
+      </div>
+      <div className="overflow-x-auto">
+        <table className="border-separate border-spacing-1 text-[11px]">
+          <caption className="sr-only">Pryor 2020 empirical ligation observation matrix</caption>
+          <thead>
+            <tr>
+              <th className="px-1.5 py-1 text-left font-mono text-slate-400">5′ \ 3′</th>
+              {cols.map((col) => (
+                <th key={col} className="px-1.5 py-1 text-center font-mono font-medium text-slate-200">
+                  {col}
+                </th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((row) => {
+              const total = rowTotals.get(row) ?? 0;
+              return (
+                <tr key={row}>
+                  <th className="px-1.5 py-1 text-left font-mono font-medium text-slate-200">{row}</th>
+                  {cols.map((col) => {
+                    const entry = lookup.get(`${row}\u0000${col}`);
+                    const count = entry?.observations ?? 0;
+                    const isWc = entry?.watson_crick ?? false;
+                    const styled = fidelityMatrixCellStyle(count, isWc, total);
+                    const pct = total > 0 ? `${((count / total) * 100).toFixed(1)}%` : 'n/a';
+                    return (
+                      <td
+                        key={col}
+                        data-fidelity-cell={styled.kind}
+                        data-fidelity-intensity={styled.intensity}
+                        title={`${row} × ${col}: ${count} observations (${pct}; ${isWc ? 'Watson–Crick cognate' : 'off-diagonal cross-talk'})`}
+                        className={`rounded border px-2 py-1 text-center font-mono tabular-nums ${styled.className}`}
+                      >
+                        {count}
+                      </td>
+                    );
+                  })}
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
+
 export function GoldenGateFidelityResults({ result: r }: { result: FidelityResult | null }) {
-  return <section aria-label="Empirical fidelity"><h4>Estimated junction-set correctness (empirical ligation model)</h4><p>{r?.status === 'available' && r.f_set !== null ? String(r.f_set) : 'Unavailable / unscored'} · not yield or colony success; does not restrict Save.</p>{r && <><p>{r.metric_version} · {r.dataset_id ?? 'no dataset'} · {r.condition_use} · {r.scope}</p>{r.dataset && <p>Reference assay: {r.dataset.restriction_enzyme_variant} / {r.dataset.ligation_enzyme}, {r.dataset.end_length}-base ends, {r.dataset.thermal_profile}, {r.dataset.buffer}. DOI {r.dataset.doi} · {r.dataset.sha256}</p>}<Messages values={[...r.reasons, ...r.caveats]} /><p>Log set score: {r.log_f_set ?? 'unavailable'}; exact-zero observed correct event: {String(r.exact_zero_observed_correct ?? 'not reported')}.</p>{Boolean(r.pair_observations?.length) && <Reveal label="pair observations">{() => <table><caption>Reported observation counts, not kinetic constants</caption><tbody>{r.pair_observations?.map((p, i) => <tr key={i}><td>{p.a} / {p.b}</td><td>{p.observations}</td><td>{p.watson_crick ? 'Watson–Crick' : 'mispair'}</td></tr>)}</tbody></table>}</Reveal>}<p>Inventory {r.inventory_complete ? 'declared complete' : 'incomplete'}; unmodeled instances: {r.unmodeled_inventory_instance_ids.join(', ') || 'none listed'}.</p><p>Repeated classes: {r.repeated_classes?.join(', ') || 'none reported'}; palindromes: {r.palindromes?.join(', ') || 'none reported'}</p><table><caption>Per-junction estimates and joining bias (separate diagnostics)</caption><tbody>{r.per_junction?.map(j => <tr key={j.representative}><td>{j.representative} / {j.complement}</td><td>{j.probability ?? 'unavailable'}</td><td>{j.correct_observations}/{j.total_observations} observations</td><td>Relative joining bias: {r.joining_bias?.find(b => b.representative === j.representative)?.relative_to_dataset_max_pooled_wc ?? 'unknown'}</td></tr>)}</tbody></table>{r.inventory.map(end => <p key={end.instance_id}>{end.instance_id}: {end.sequence ?? 'unknown'} · {end.role} · {end.removed ? 'removed' : 'present'} · {end.phosphorylation ?? 'unknown chemistry'}</p>)}</>}</section>;
+  const rowTotals = new Map<string, number>();
+  for (const obs of r?.pair_observations ?? []) {
+    rowTotals.set(obs.a, (rowTotals.get(obs.a) ?? 0) + obs.observations);
+  }
+  return <section aria-label="Empirical fidelity"><h4>Estimated junction-set correctness (empirical ligation model)</h4><p>{r?.status === 'available' && r.f_set !== null ? String(r.f_set) : 'Unavailable / unscored'} · not yield or colony success; does not restrict Save.</p>{r && <><p>{r.metric_version} · {r.dataset_id ?? 'no dataset'} · {r.condition_use} · {r.scope}</p>{r.dataset && <p>Reference assay: {r.dataset.restriction_enzyme_variant} / {r.dataset.ligation_enzyme}, {r.dataset.end_length}-base ends, {r.dataset.thermal_profile}, {r.dataset.buffer}. DOI {r.dataset.doi} · {r.dataset.sha256}</p>}<Messages values={[...r.reasons, ...r.caveats]} /><p>Log set score: {r.log_f_set ?? 'unavailable'}; exact-zero observed correct event: {String(r.exact_zero_observed_correct ?? 'not reported')}.</p>{Boolean(r.pair_observations?.length) && <><PryorFidelityHeatmap observations={r.pair_observations!} /><Reveal label="pair observations">{() => <table className="border-separate border-spacing-y-0.5 text-xs"><caption>Reported observation counts, not kinetic constants</caption><tbody>{r.pair_observations?.map((p, i) => { const cell = fidelityMatrixCellStyle(p.observations, p.watson_crick, rowTotals.get(p.a) ?? 0); return <tr key={i}><td className="px-2 py-1 font-mono">{p.a} / {p.b}</td><td className={`rounded border px-2 py-1 font-mono tabular-nums ${cell.className}`}>{p.observations}</td><td className="px-2 py-1">{p.watson_crick ? 'Watson–Crick' : 'mispair'}</td></tr>; })}</tbody></table>}</Reveal></>}<p>Inventory {r.inventory_complete ? 'declared complete' : 'incomplete'}; unmodeled instances: {r.unmodeled_inventory_instance_ids.join(', ') || 'none listed'}.</p><p>Repeated classes: {r.repeated_classes?.join(', ') || 'none reported'}; palindromes: {r.palindromes?.join(', ') || 'none reported'}</p><table className="border-separate border-spacing-1 text-xs"><caption>Per-junction estimates and joining bias (separate diagnostics)</caption><tbody>{r.per_junction?.map(j => <tr key={j.representative}><td className="px-2 py-1 font-mono">{j.representative} / {j.complement}</td><td className={`rounded px-2 py-1 font-mono tabular-nums ${fidelityProbabilityCellClass(j.probability)}`}>{j.probability ?? 'unavailable'}</td><td className="px-2 py-1">{j.correct_observations}/{j.total_observations} observations</td><td className="px-2 py-1">Relative joining bias: {r.joining_bias?.find(b => b.representative === j.representative)?.relative_to_dataset_max_pooled_wc ?? 'unknown'}</td></tr>)}</tbody></table>{r.inventory.map(end => <p key={end.instance_id}>{end.instance_id}: {end.sequence ?? 'unknown'} · {end.role} · {end.removed ? 'removed' : 'present'} · {end.phosphorylation ?? 'unknown chemistry'}</p>)}</>}</section>;
 }
 export function GoldenGateDomesticationResults({ result, onAccept }: { result: DomesticationResult; onAccept?: (proposal: DomesticationResult) => void }) {
   return <section aria-label="Domestication proposal"><h4>{result.status}</h4><p>{result.engine}; evaluated {result.candidates_evaluated}; search complete {String(result.search_complete)}; minimal edits proven {String(result.minimal_edits_proven)}.</p><Messages values={result.diagnostics} /><table><caption>Proposed substitutions (source unchanged)</caption><tbody>{result.edits.map(e => <tr key={e.position}><td>{e.position}</td><td>{e.original} → {e.proposed}</td><td>{e.affected_feature_ids.join(', ')}</td></tr>)}</tbody></table>{result.translations.map(t => <p key={t.feature_id}>{t.feature_id}: {t.original} → {t.proposed ?? 'no proposal'}; start {t.original_start_codon ?? 'ordinary'} → {t.proposed_start_codon ?? 'unknown'}</p>)}{result.proposed_sequence && <textarea aria-label="Proposed DNA" readOnly value={result.proposed_sequence} />}{onAccept && result.status === 'proposal' && <button type="button" onClick={() => onAccept(structuredClone(result))}>Accept this proposal as derived material</button>}<p>Acceptance must create derived lineage and recalculate primers/digest/scores. It must not relabel an edited sequence as the original immutable revision.</p></section>;

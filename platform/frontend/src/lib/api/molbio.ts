@@ -86,6 +86,7 @@ export interface NucleotideSequence {
     operation?: string | null;
     operation_params?: Record<string, unknown> | null;
     version?: number | null;
+    current_revision_id?: string | null;
     entity_kind?: string;
     topology?: 'circular' | 'linear';
     created_at: string;
@@ -157,8 +158,8 @@ export interface FetchNucleotideSequencesParams {
     sort_desc?: boolean;
 }
 
-export const fetchNucleotideSequences = async (params: FetchNucleotideSequencesParams = {}) => {
-    const response = await api.get<NucleotideSequenceListItem[]>('/api/sequences/', { params });
+export const fetchNucleotideSequences = async (params: FetchNucleotideSequencesParams = {}, signal?: AbortSignal) => {
+    const response = await api.get<NucleotideSequenceListItem[]>('/api/sequences/', { params, signal });
     if (params.project_membership === 'unassigned' && response.headers['x-bns-sequence-scope'] !== 'unassigned') {
         throw new Error('The sequence shelf needs the updated Project membership API. Project sequences were hidden.');
     }
@@ -262,13 +263,18 @@ export const commitMolBioSequenceImport = (payload: MolBioSequenceImportPayload)
 export const fetchSavedGibsonWorkups = (params?: { limit?: number; offset?: number }, signal?: AbortSignal) =>
     api.get<SavedGibsonWorkupListItem[]>('/api/sequences/assembly-workups', { params, signal });
 
-export const fetchNucleotideSequence = (id: string) =>
-    api.get<NucleotideSequence>(`/api/sequences/${id}`);
+export const fetchNucleotideSequence = (id: string, signal?: AbortSignal) =>
+    api.get<NucleotideSequence>(`/api/sequences/${id}`, { signal });
 
 export const createNucleotideSequence = (data: NucleotideSequenceCreate) =>
     api.post<NucleotideSequence>('/api/sequences/', data);
 
-export const updateNucleotideSequence = (id: string, data: Partial<NucleotideSequenceCreate>) =>
+export interface NucleotideSequenceUpdate extends Partial<NucleotideSequenceCreate> {
+    expected_version?: number | null;
+    expected_revision_id?: string | null;
+}
+
+export const updateNucleotideSequence = (id: string, data: NucleotideSequenceUpdate) =>
     api.put<NucleotideSequence>(`/api/sequences/${id}`, data);
 
 export const deleteNucleotideSequence = (id: string) =>
@@ -306,3 +312,46 @@ export const importMolBioBranch = (bundle: MolBioBranchBundle, idempotencyKey?: 
     apiData(api.post<MolBioBranchImportResult>('/api/molbio/branches/import', {
         bundle, ...(idempotencyKey ? { idempotency_key: idempotencyKey } : {}),
     }));
+
+export interface SavedSequenceAlignmentRequest {
+    title: string;
+    reference_sequence_id: string;
+    reference_revision_id: string;
+    query_sequence_id: string;
+    query_revision_id: string;
+    reference_start?: number | null;
+    reference_end?: number | null;
+    settings?: Record<string, unknown>;
+    idempotency_key: string;
+}
+
+export interface SavedSequenceAlignmentDetail {
+    operation_id: string;
+    operation_kind: string;
+    title: string;
+    created_at: string;
+    reference_sequence_id: string;
+    reference_revision_id: string;
+    reference_name?: string | null;
+    query_sequence_id: string;
+    query_revision_id: string;
+    query_name?: string | null;
+    reference_start?: number | null;
+    reference_end?: number | null;
+    settings?: Record<string, unknown>;
+    score: number;
+    identity_pct: number;
+    variant_count: number;
+    has_full_result: boolean;
+    result?: Record<string, unknown> | null;
+    reopen_href: string;
+}
+
+export const saveMolBioAlignment = (payload: SavedSequenceAlignmentRequest) =>
+    api.post<SavedSequenceAlignmentDetail>('/api/molbio/alignment/save', payload);
+
+export const fetchSavedMolBioAlignment = (operationId: string, signal?: AbortSignal) =>
+    api.get<SavedSequenceAlignmentDetail>(
+        `/api/molbio/alignment/saved/${encodeURIComponent(operationId)}`,
+        { signal },
+    );

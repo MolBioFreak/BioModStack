@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
     fetchRevisionRelatives,
     type RelativeEdge,
@@ -83,6 +83,7 @@ export function RelatedList({ revisionId, actions, depth = 0 }: {
     const [cursor, setCursor] = useState<string | null>(null);
     const [loading, setLoading] = useState(false);
     const [error, setError] = useState<string | null>(null);
+    const loadMoreAbortRef = useRef<AbortController | null>(null);
 
     const load = useCallback((after: string | null, signal?: AbortSignal) => {
         setLoading(true);
@@ -99,13 +100,25 @@ export function RelatedList({ revisionId, actions, depth = 0 }: {
     }, [revisionId]);
 
     useEffect(() => {
+        loadMoreAbortRef.current?.abort();
         const controller = new AbortController();
         setData(null);
         setDerived([]);
         setCursor(null);
         load(null, controller.signal);
-        return () => controller.abort();
+        return () => {
+            controller.abort();
+            loadMoreAbortRef.current?.abort();
+        };
     }, [load]);
+
+    const handleLoadMore = useCallback(() => {
+        if (!cursor) return;
+        loadMoreAbortRef.current?.abort();
+        const controller = new AbortController();
+        loadMoreAbortRef.current = controller;
+        load(cursor, controller.signal);
+    }, [cursor, load]);
 
     return (
         <div className="mt-2 space-y-2 border-l border-slate-700 pl-2" data-relatives-depth={depth}>
@@ -121,7 +134,7 @@ export function RelatedList({ revisionId, actions, depth = 0 }: {
                 <OperationBlock key={`d-${operation.operation_id}`} operation={operation} show="outputs" heading="Used in" actions={actions} depth={depth} />
             ))}
             {cursor && (
-                <button type="button" disabled={loading} className="text-xs text-cyan-300" onClick={() => load(cursor)}>
+                <button type="button" disabled={loading} className="text-xs text-cyan-300" onClick={handleLoadMore}>
                     {loading ? 'Loading…' : 'Load more'}
                 </button>
             )}

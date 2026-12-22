@@ -11,6 +11,7 @@ MAX_BOUNDED_FOLD_LENGTH = 5000
 MAX_BP_SPAN = 1000
 
 CANONICAL_RNA_BASES = frozenset({"A", "U", "G", "C"})
+VALID_HARD_CONSTRAINT_CHARS = frozenset("().<>x|l")
 
 
 class RnaStructureError(ValueError):
@@ -104,13 +105,33 @@ def _build_model_details(RNA: Any, sequence_length: int, settings: RnaStructureS
     return md
 
 
+def _validate_hard_constraints(constraint: str, sequence_length: int) -> None:
+    if len(constraint) != sequence_length:
+        raise RnaStructureError(
+            f"Hard-constraint string has length {len(constraint)} but the RNA is {sequence_length} nt long"
+        )
+    invalid_chars = sorted({ch for ch in constraint if ch not in VALID_HARD_CONSTRAINT_CHARS})
+    if invalid_chars:
+        raise RnaStructureError(
+            "Hard-constraint string contains unsupported character(s): "
+            f"{', '.join(repr(ch) for ch in invalid_chars)}"
+        )
+    depth = 0
+    for ch in constraint:
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth < 0:
+                raise RnaStructureError("Hard-constraint string has unbalanced parentheses")
+    if depth != 0:
+        raise RnaStructureError("Hard-constraint string has unbalanced parentheses")
+
+
 def _apply_constraints(RNA: Any, fc: Any, sequence: str, settings: RnaStructureSettings, warnings: list[str]) -> None:
     if settings.hard_constraints:
         constraint = settings.hard_constraints.strip()
-        if len(constraint) != len(sequence):
-            raise RnaStructureError(
-                f"Hard-constraint string has length {len(constraint)} but the RNA is {len(sequence)} nt long"
-            )
+        _validate_hard_constraints(constraint, len(sequence))
         fc.hc_add_from_db(constraint, RNA.CONSTRAINT_DB_DEFAULT)
         warnings.append("Applied hard constraints from pseudo dot-bracket notation")
 
@@ -126,8 +147,10 @@ def _apply_constraints(RNA: Any, fc: Any, sequence: str, settings: RnaStructureS
             f"SHAPE guidance has {len(settings.shape_reactivities)} values but the RNA is {len(sequence)} nt long"
         )
 
+    # ViennaRNA sc_add_SHAPE_deigan expects a 1-based vector (index 0 is a dummy sentinel).
     reactivities = RNA.DoubleVector(
-        [
+        [-999.0]
+        + [
             -999.0 if value is None else float(value)
             for value in settings.shape_reactivities
         ]
@@ -152,7 +175,7 @@ def _extract_probabilities(fc: Any, sequence: str, cutoff: float, max_pairs: int
     paired_probabilities = [0.0] * length
     pairs: list[dict[str, Any]] = []
 
-    for entry in fc.plist_from_probs(cutoff):
+    for entry in fc.plist_from_probs(0.0):
         i = int(entry.i) - 1
         j = int(entry.j) - 1
         probability = float(entry.p)
@@ -161,11 +184,12 @@ def _extract_probabilities(fc: Any, sequence: str, cutoff: float, max_pairs: int
 
         paired_probabilities[i] += probability
         paired_probabilities[j] += probability
-        pairs.append({
-            "i": i,
-            "j": j,
-            "probability": probability,
-        })
+        if probability >= cutoff:
+            pairs.append({
+                "i": i,
+                "j": j,
+                "probability": probability,
+            })
 
     total_pair_count = len(pairs)
     pairs.sort(key=lambda pair: (-pair["probability"], pair["i"], pair["j"]))

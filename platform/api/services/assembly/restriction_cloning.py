@@ -199,8 +199,11 @@ def _backbone_piece(fragments: tuple[DigestFragment, ...], region: tuple[int, in
     if len(fragments) != 2:
         return None
     if region is not None:
+        r_start, r_end = region
         def covers(fragment: DigestFragment) -> bool:
-            return any(s < region[1] and region[0] < e for s, e in fragment.source_segments)
+            if r_start <= r_end:
+                return any(s < r_end and r_start < e for s, e in fragment.source_segments)
+            return any(s < r_end or r_start < e for s, e in fragment.source_segments)
         keep = [f for f in fragments if not covers(f)]
         if len(keep) == 1:
             return keep[0]
@@ -515,7 +518,11 @@ def _suggest_restriction_cloning(body: dict[str, Any]) -> dict[str, Any]:
 
     vector_single = _single_cutters(backbone, btopo, catalog, records)
     if region is not None:
-        vector_single = {k: v for k, v in vector_single.items() if region[0] <= v["cut"] <= region[1]}
+        r_start, r_end = region
+        if r_start <= r_end:
+            vector_single = {k: v for k, v in vector_single.items() if r_start <= v["cut"] <= r_end}
+        else:
+            vector_single = {k: v for k, v in vector_single.items() if v["cut"] >= r_start or v["cut"] <= r_end}
     insert_single = _single_cutters(insert_full, itopo, catalog, records)
     # Existing flank sites: left flank cuts at/before the payload start, right flank at/after its end.
     # With an explicit payload interval the flank sites must lie outside it; otherwise the payload is

@@ -160,6 +160,8 @@ class NucleotideSequenceUpdate(BaseModel):
     organism: Optional[str] = None
     accession: Optional[str] = None
     source_file: Optional[str] = None
+    expected_version: Optional[int] = None
+    expected_revision_id: Optional[str] = None
 
 
 class NucleotideSequenceResponse(BaseModel):
@@ -185,6 +187,7 @@ class NucleotideSequenceResponse(BaseModel):
     operation: Optional[str]
     operation_params: Optional[dict]
     version: Optional[int]
+    current_revision_id: Optional[str] = None
     entity_kind: str
     topology: str
     created_at: datetime
@@ -444,7 +447,25 @@ async def _molecular_revision_response(
     )
 
 
-def serialize_sequence(seq: NucleotideSequence) -> NucleotideSequenceResponse:
+async def _latest_revision_id(
+    session: AsyncSession,
+    sequence_id: str,
+) -> Optional[str]:
+    """Return the latest immutable MolecularRevision.id for sequence_id, if any."""
+    return (
+        await session.execute(
+            select(MolecularRevision.id)
+            .where(MolecularRevision.document_id == sequence_id)
+            .order_by(MolecularRevision.revision_number.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+
+
+def serialize_sequence(
+    seq: NucleotideSequence,
+    current_revision_id: Optional[str] = None,
+) -> NucleotideSequenceResponse:
     """Serialize a DB sequence row with computed frontend-facing metadata."""
     strandedness = normalize_molecule_strandedness(getattr(seq, "molecule_strandedness", None), seq.sequence_type)
     orientation = normalize_molecule_orientation(getattr(seq, "molecule_orientation", None), strandedness)
@@ -471,6 +492,7 @@ def serialize_sequence(seq: NucleotideSequence) -> NucleotideSequenceResponse:
         operation=seq.operation,
         operation_params=seq.operation_params,
         version=seq.version,
+        current_revision_id=current_revision_id,
         entity_kind=entity_kind_for(seq.sequence_type, seq.is_circular, strandedness, orientation),
         topology=topology_for(seq.is_circular),
         created_at=seq.created_at,
@@ -835,19 +857,12 @@ async def list_sequences(
             candidates = (await session.execute(query.offset(scan_offset).limit(batch_size))).all()
             if not candidates:
                 break
+            skip_native_check = False
             if getattr(native, "_is_lazy_molbio_ngs_session", False):
                 from biomodstack_runtime_profile import install_feature_enabled
-                if not install_feature_enabled("ngs_ont"):
-                    assigned = set()
-                else:
-                    assigned = set((await native.scalars(
-                        select(receipt_sequence_id).select_from(MolBioNGSMemberReceipt)
-                        .join(MolBioNGSDomainStateMember, MolBioNGSDomainStateMember.receipt_id == MolBioNGSMemberReceipt.receipt_id)
-                        .join(MolBioNGSDomainState, MolBioNGSDomainState.current_state_revision_id == MolBioNGSDomainStateMember.state_revision_id)
-                        .where(MolBioNGSMemberReceipt.entity_kind == "molecular_revision",
-                               receipt_sequence_id.in_([candidate.id for candidate in candidates]))
-                        .distinct()
-                    )).all())
+                skip_native_check = not install_feature_enabled("ngs_ont")
+            if skip_native_check:
+                assigned = set()
             else:
                 assigned = set((await native.scalars(
                     select(receipt_sequence_id).select_from(MolBioNGSMemberReceipt)
@@ -1081,6 +1096,7 @@ async def create_sequence(
         gc_content=calculate_gc_content(cleaned_seq)
     )
     
+    await begin_immediate_molbio_write(session)
     session.add(seq)
     await record_sequence_revision(
         session,
@@ -1090,8 +1106,9 @@ async def create_sequence(
     )
     await session.commit()
     await session.refresh(seq)
+    current_rev_id = await _latest_revision_id(session, seq.id)
     
-    return serialize_sequence(seq)
+    return serialize_sequence(seq, current_revision_id=current_rev_id)
 
 
 @router.get("/{sequence_id}", response_model=NucleotideSequenceResponse)
@@ -1108,7 +1125,8 @@ async def get_sequence(
     if not seq:
         raise HTTPException(status_code=404, detail="Sequence not found")
     
-    response = serialize_sequence(seq)
+    current_rev_id = await _latest_revision_id(session, seq.id)
+    response = serialize_sequence(seq, current_revision_id=current_rev_id)
     response.operation_params = await resolve_sequence_operation_params(session, seq.operation_params)
     return response
 
@@ -1128,6 +1146,30 @@ async def update_sequence(
     
     if not seq:
         raise HTTPException(status_code=404, detail="Sequence not found")
+
+    if data.expected_version is not None or data.expected_revision_id is not None:
+        current_rev_id = await _latest_revision_id(session, seq.id)
+        current_version = seq.version or 1
+        if (
+            (data.expected_version is not None and current_version != data.expected_version)
+            or (data.expected_revision_id is not None and current_rev_id != data.expected_revision_id)
+        ):
+            current_name = seq.name
+            current_updated_at = seq.updated_at.isoformat() if seq.updated_at else None
+            await session.rollback()
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "stale_sequence_revision",
+                    "message": "This construct was modified elsewhere since you loaded it.",
+                    "expected_version": data.expected_version,
+                    "expected_revision_id": data.expected_revision_id,
+                    "current_version": current_version,
+                    "current_revision_id": current_rev_id,
+                    "current_name": current_name,
+                    "current_updated_at": current_updated_at,
+                },
+            )
 
     provided_fields = data.model_fields_set
     values: dict[str, Any] = {}
@@ -1200,8 +1242,9 @@ async def update_sequence(
 
     await session.commit()
     await session.refresh(seq)
+    current_rev_id = await _latest_revision_id(session, seq.id)
     
-    response = serialize_sequence(seq)
+    response = serialize_sequence(seq, current_revision_id=current_rev_id)
     response.operation_params = await resolve_sequence_operation_params(session, seq.operation_params)
     return response
 
@@ -1305,8 +1348,9 @@ async def add_feature(
 
     await session.commit()
     await session.refresh(seq)
+    current_rev_id = await _latest_revision_id(session, seq.id)
     
-    response = serialize_sequence(seq)
+    response = serialize_sequence(seq, current_revision_id=current_rev_id)
     response.operation_params = await resolve_sequence_operation_params(session, seq.operation_params)
     return response
 

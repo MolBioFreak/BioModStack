@@ -60,7 +60,7 @@ export function GoldenGateFragmentsSetup({ enzymes, currentMolecule, selectedMol
     enzymes: Enzyme[]; currentMolecule: Mol; selectedMolecule: Mol | null; onUse: (request: WorkflowRequest) => void;
 }) {
     const [rows, setRows] = useState<PartRow[]>([]);
-    const [chosen, setChosen] = useState<string[]>([]);
+    const [chosen, setChosen] = useState<string[] | null>(null);
     const [order, setOrder] = useState<'given' | 'auto'>('given');
     const [preparation, setPreparation] = useState<'synthesis' | 'pcr'>('synthesis');
     const [vector, setVector] = useState<Mol | null>(null);
@@ -73,7 +73,8 @@ export function GoldenGateFragmentsSetup({ enzymes, currentMolecule, selectedMol
     const [error, setError] = useState<string | null>(null);
     const [result, setResult] = useState<{ data: SuggestGoldenGateResponse; rows: PartRow[] } | null>(null);
     const seq = useRef(0); const keys = useRef(0);
-    const enzymeIds = chosen.length ? chosen : enzymes[0] ? [enzymes[0].enzyme_id] : [];
+    const pendingFragmentRerunRef = useRef(false);
+    const enzymeIds = chosen !== null ? chosen : (enzymes[0] ? [enzymes[0].enzyme_id] : []);
     useEffect(() => { seq.current++; setResult(null); setBusy(false); }, [rows, chosen, order, preparation, vector, vectorMode, vectorPaste, circular]);
 
     const add = (m: Mol) => setRows(list => [...list, { key: `p${++keys.current}`, name: m.name, sequence: m.sequence, circular: m.circular, revision_id: m.revision_id, orientation: 'forward', kind: 'auto', left: '', right: '', retained: null }]);
@@ -92,10 +93,14 @@ export function GoldenGateFragmentsSetup({ enzymes, currentMolecule, selectedMol
         finally { if (mine === seq.current) setBusy(false); }
     };
     const pickFragment = (key: string, index: number) => {
-        const next = rows.map(r => r.key === key ? { ...r, retained: index } : r);
-        setRows(next);
-        setTimeout(() => void run(next), 0);
+        pendingFragmentRerunRef.current = true;
+        setRows((current) => current.map(r => r.key === key ? { ...r, retained: index } : r));
     };
+    useEffect(() => {
+        if (!pendingFragmentRerunRef.current) return;
+        pendingFragmentRerunRef.current = false;
+        void run(rows);
+    }, [rows]);
     const reports = result?.data.part_reports ?? [];
 
     return <div aria-label="Assemble from fragments" className="space-y-3">

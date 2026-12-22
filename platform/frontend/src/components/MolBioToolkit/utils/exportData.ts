@@ -175,10 +175,15 @@ export function genbankPrimerFeatures(primers: GenbankPrimer[], sequenceLength: 
             const value = primer.notes?.[key];
             if (typeof value === 'string' && value) notes[key] = [value];
         }
+        // canonical.sites is in top-strand order ([start..n, 0..end] for wrapped primers).
+        // genbankFeature expects biological part order and reverses minus-strand segments
+        // for GenBank output, so pass minus-strand sites reversed so GenBank emits
+        // complement(join(start+1..n, 1..end)).
+        const biologicalSites = canonical.strand === -1 ? [...sites].reverse() : sites;
         return [genbankFeature({
             name: canonical.name, type: 'primer_bind', start: sites[0].start, end: sites[0].end,
             strand: canonical.strand,
-            segments: sites.map((site) => ({ start: site.start, end: site.end })),
+            segments: biologicalSites.map((site) => ({ start: site.start, end: site.end })),
             notes,
         })];
     });

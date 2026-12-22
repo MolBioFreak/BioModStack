@@ -78,6 +78,7 @@ export function PrimerPanel({
                     tmSettings={tmSettings}
                     primers={primers}
                     hoveredPrimerId={ctrl.hoveredPrimerId}
+                    addingPrimer={ctrl.addingPrimer}
                     onSelectionAsPrimer={ctrl.handleSelectionAsPrimer}
                     onNewPrimerNameChange={ctrl.setNewPrimerName}
                     onNewPrimerSeqChange={(value) => { ctrl.setNewPrimerSeq(value); ctrl.setSelectionPrimerDraft(null); }}
