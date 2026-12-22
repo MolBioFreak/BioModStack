@@ -121,13 +121,13 @@ export function PCRPanel(props: PCRPanelProps) {
     const [historyNextOffset, setHistoryNextOffset] = useState<number | null>(null);
     const [currentRevisionId, setCurrentRevisionId] = useState<string | null>(null);
     const historyOwner = hasExactPcrPair ? requestedPcrExperimentId : null;
-    if (historyPage.owner !== historyOwner) {
+    useEffect(() => {
         setHistoryPage({ owner: historyOwner, offset: 0 });
         setRevisionHistory([]);
         setHistoryError(null);
         setHistoryNextOffset(null);
         setCurrentRevisionId(null);
-    }
+    }, [historyOwner]);
     const historyOffset = historyPage.owner === historyOwner ? historyPage.offset : 0;
     const [authorityLoading, setAuthorityLoading] = useState(false);
     const [authorityError, setAuthorityError] = useState<string | null>(null);
@@ -136,7 +136,7 @@ export function PCRPanel(props: PCRPanelProps) {
 
     const sequenceType: 'dna' | 'rna' = sequenceData.sequenceType === 'rna' ? 'rna' : 'dna';
     const unitLabel = sequenceUnitLabel(sequenceType);
-    const pcrOwner = useInputOwnership([sequenceId, sequenceData.sequence, sequenceData.name, sequenceData.circular, sequenceType, forwardPrimer, reversePrimer, tmSettings, productName, persistImmutableRevision, minAnnealLength, forwardSite, reverseSite]);
+    const pcrOwner = useInputOwnership([sequenceId, sequenceData.sequence, sequenceData.name, sequenceData.circular, sequenceType, forwardPrimer, reversePrimer, tmSettings, minAnnealLength, forwardSite, reverseSite]);
     useEffect(() => { setResult(null); setPersistedResult(null); setLoading(false); }, [pcrOwner.token]);
     useEffect(() => { setForwardSite(''); setReverseSite(''); }, [sequenceData.sequence, sequenceData.circular, forwardPrimer, reversePrimer, minAnnealLength]);
 

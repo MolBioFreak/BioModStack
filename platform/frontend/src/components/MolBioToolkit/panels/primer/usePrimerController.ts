@@ -57,6 +57,8 @@ export function usePrimerController({
     const [librarySearch, setLibrarySearch] = useState('');
     const [showFavoritesOnly, setShowFavoritesOnly] = useState(false);
     const [saveToLibrary, setSaveToLibrary] = useState(true);
+    const [addingPrimer, setAddingPrimer] = useState(false);
+    const addingPrimerRef = useRef(false);
     const [error, setError] = useState<string | null>(null);
     const [draftTmState, setDraftTmState] = useState<{ token: object; value: PrimerTmResult | null } | null>(null);
     const [draftTmLoading, setDraftTmLoading] = useState(false);
@@ -224,64 +226,72 @@ export function usePrimerController({
     };
 
     const addPrimer = async () => {
+        if (addingPrimerRef.current) return;
         const cleanedPrimer = cleanNucleotideSequence(newPrimerSeq);
         if (!cleanedPrimer || cleanedPrimer.length < 10) return;
         if (!isValidNucleotideSequence(newPrimerSeq)) { setError('Primer contains invalid nucleotide characters.'); return; }
+        addingPrimerRef.current = true;
+        setAddingPrimer(true);
         setError(null);
-        const pinnedPrepared = selectionPrimerDraft
-            ? prepareSelectionPrimer(selectionPrimerDraft.snapshot, selectionPrimerDraft.direction, sequenceType)
-            : null;
-        const usePinnedPlacement = Boolean(
-            selectionPrimerDraft && pinnedPrepared
-            && selectionPrimerDraft.templateSequence === sequenceData.sequence
-            && selectionPrimerDraft.templateCircular === sequenceData.circular
-            && selectionPrimerDraft.templateType === sequenceType
-            && cleanedPrimer === cleanNucleotideSequence(selectionPrimerDraft.expectedSequence)
-            && isReverse === (selectionPrimerDraft.direction === 'reverse'),
-        );
-        const binding = usePinnedPlacement && selectionPrimerDraft
-            ? { start: selectionPrimerDraft.snapshot.placement.start, end: selectionPrimerDraft.snapshot.placement.end, annealLength: selectionPrimerDraft.snapshot.length }
-            : draftBinding;
-        if (!binding) {
-            setError('No primer annealing site was found on the current construct. Tailed primers are supported, but the 3′ annealing region must match.');
-            return;
-        }
-        const sequenceTypeForPrimer = inferSequenceTypeFromSequence(cleanedPrimer);
-        const annealSequence = cleanedPrimer.slice(cleanedPrimer.length - binding.annealLength);
-        const effectiveTmResult = (annealSequence === draftTmSequence ? draftTmResult : null) ?? await calculateTmForSequence(
-            annealSequence,
-            inferSequenceTypeFromSequence(annealSequence),
-        );
-        if (!addOwner.isCurrent()) return;
-        const primerName = newPrimerName || `Primer_${(sequenceData.primers?.length || 0) + 1}`;
-        const primer = buildManualOrPinnedPrimer({
-            primerName, cleanedPrimer, sequenceTypeForPrimer, binding, isReverse, usePinnedPlacement,
-            selectionPrimerDraft, pinnedPrepared, effectiveTmResult, annealSequence, tmSettings,
-            sequenceLength: sequenceData.sequence.length, circular: sequenceData.circular,
-        });
-        if (saveToLibrary) {
-            try {
-                const libraryData: PrimerCreate = {
-                    name: primer.name,
-                    sequence: primer.sequence,
-                    sequence_type: sequenceTypeForPrimer,
-                    primer_type: isReverse ? 'reverse' : 'forward',
-                    binding_strand: primer.strand,
-                    tm_settings: tmSettings,
-                };
-                await createPrimer(libraryData);
-            } catch (createError) {
-                if (addOwner.isCurrent()) setError(`Primer was not added: library save failed. ${createError instanceof Error ? createError.message : 'Retry, or uncheck Save to library.'}`);
+        try {
+            const pinnedPrepared = selectionPrimerDraft
+                ? prepareSelectionPrimer(selectionPrimerDraft.snapshot, selectionPrimerDraft.direction, sequenceType)
+                : null;
+            const usePinnedPlacement = Boolean(
+                selectionPrimerDraft && pinnedPrepared
+                && selectionPrimerDraft.templateSequence === sequenceData.sequence
+                && selectionPrimerDraft.templateCircular === sequenceData.circular
+                && selectionPrimerDraft.templateType === sequenceType
+                && cleanedPrimer === cleanNucleotideSequence(selectionPrimerDraft.expectedSequence)
+                && isReverse === (selectionPrimerDraft.direction === 'reverse'),
+            );
+            const binding = usePinnedPlacement && selectionPrimerDraft
+                ? { start: selectionPrimerDraft.snapshot.placement.start, end: selectionPrimerDraft.snapshot.placement.end, annealLength: selectionPrimerDraft.snapshot.length }
+                : draftBinding;
+            if (!binding) {
+                setError('No primer annealing site was found on the current construct. Tailed primers are supported, but the 3′ annealing region must match.');
                 return;
             }
+            const sequenceTypeForPrimer = inferSequenceTypeFromSequence(cleanedPrimer);
+            const annealSequence = cleanedPrimer.slice(cleanedPrimer.length - binding.annealLength);
+            const effectiveTmResult = (annealSequence === draftTmSequence ? draftTmResult : null) ?? await calculateTmForSequence(
+                annealSequence,
+                inferSequenceTypeFromSequence(annealSequence),
+            );
+            if (!addOwner.isCurrent()) return;
+            const primerName = newPrimerName || `Primer_${(sequenceData.primers?.length || 0) + 1}`;
+            const primer = buildManualOrPinnedPrimer({
+                primerName, cleanedPrimer, sequenceTypeForPrimer, binding, isReverse, usePinnedPlacement,
+                selectionPrimerDraft, pinnedPrepared, effectiveTmResult, annealSequence, tmSettings,
+                sequenceLength: sequenceData.sequence.length, circular: sequenceData.circular,
+            });
+            if (saveToLibrary) {
+                try {
+                    const libraryData: PrimerCreate = {
+                        name: primer.name,
+                        sequence: primer.sequence,
+                        sequence_type: sequenceTypeForPrimer,
+                        primer_type: isReverse ? 'reverse' : 'forward',
+                        binding_strand: primer.strand,
+                        tm_settings: tmSettings,
+                    };
+                    await createPrimer(libraryData);
+                } catch (createError) {
+                    if (addOwner.isCurrent()) setError(`Primer was not added: library save failed. ${createError instanceof Error ? createError.message : 'Retry, or uncheck Save to library.'}`);
+                    return;
+                }
+            }
+            if (!addOwner.isCurrent()) return;
+            onAddPrimer(primer);
+            setNewPrimerName('');
+            setNewPrimerSeq('');
+            setIsReverse(false);
+            setSelectionPrimerDraft(null);
+            setDraftTmState({ token: tmOwner.token, value: null });
+        } finally {
+            addingPrimerRef.current = false;
+            setAddingPrimer(false);
         }
-        if (!addOwner.isCurrent()) return;
-        onAddPrimer(primer);
-        setNewPrimerName('');
-        setNewPrimerSeq('');
-        setIsReverse(false);
-        setSelectionPrimerDraft(null);
-        setDraftTmState({ token: tmOwner.token, value: null });
     };
 
     const highlightPrimer = (primer: Primer | null) => {
@@ -312,12 +322,12 @@ export function usePrimerController({
 
     const handleToggleFavorite = async (primerId: string) => {
         try { await togglePrimerFavorite(primerId); void currentLoadLibrary.current(); }
-        catch (toggleError) { console.error('Failed to toggle favorite:', toggleError); }
+        catch (toggleError) { setError(toggleError instanceof Error ? toggleError.message : 'Failed to update primer favorite status.'); }
     };
 
     const handleDeleteFromLibrary = async (primerId: string) => {
         try { await deletePrimerApi(primerId); void currentLoadLibrary.current(); }
-        catch (deleteError) { console.error('Failed to delete primer:', deleteError); }
+        catch (deleteError) { setError(deleteError instanceof Error ? deleteError.message : 'Failed to delete primer from library.'); }
     };
 
     return {
@@ -326,7 +336,7 @@ export function usePrimerController({
         selectionPrimerDraft, setSelectionPrimerDraft, hoveredPrimerId, setHoveredPrimerId,
         activeTab, setActiveTab, libraryPrimers, libraryLoading, libraryHasMore,
         librarySearch, setLibrarySearch, showFavoritesOnly, setShowFavoritesOnly,
-        saveToLibrary, setSaveToLibrary, error, draftTmResult, draftTmLoading, draftQc,
+        saveToLibrary, setSaveToLibrary, addingPrimer, error, draftTmResult, draftTmLoading, draftQc,
         sequenceType, unitLabel, selectedRegion, cleanedDraftPrimer, draftBinding,
         loadLibrary, handleSelectionAsPrimer, addPrimer, highlightPrimer,
         addLibraryPrimerToSequence, handleToggleFavorite, handleDeleteFromLibrary,
