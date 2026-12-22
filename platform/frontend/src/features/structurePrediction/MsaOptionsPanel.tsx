@@ -10,7 +10,6 @@ import {
     DEFAULT_COLABFOLD_API_HOST,
     DEFAULT_COLABFOLD_BATCH_SIZE,
     formatPrefetchEta,
-    MAX_COLABFOLD_BATCH_SIZE,
     type MsaPrefetchOperation,
 } from '../../lib/msaPrefetchApi';
 import type { MsaPrefetchControlState } from './types';
@@ -130,11 +129,9 @@ export function MsaOptionsPanel({
         && !prefetchRunning,
     );
 
-    const batchSizeHint = msaPrefetch?.inspect?.max_batch_size
-        ? `Recommended ${msaPrefetch.inspect.recommended_batch_size} · max ${msaPrefetch.inspect.max_batch_size}`
-        : hasCustomHost
-            ? `Up to ${MAX_COLABFOLD_BATCH_SIZE} for custom server`
-            : `Default ${DEFAULT_COLABFOLD_BATCH_SIZE} public · up to ${MAX_COLABFOLD_BATCH_SIZE} custom GCP`;
+    const batchSizeHint = msaPrefetch?.inspect
+        ? `Recommended ${msaPrefetch.inspect.recommended_batch_size}`
+        : `Default ${hasCustomHost ? 100 : DEFAULT_COLABFOLD_BATCH_SIZE}`;
 
     return (
         <div className="border border-[var(--border-primary)] rounded-lg overflow-hidden">
@@ -258,7 +255,6 @@ export function MsaOptionsPanel({
                                     type="number"
                                     aria-label="MSA Batch Size"
                                     min={1}
-                                    max={MAX_COLABFOLD_BATCH_SIZE}
                                     step={1}
                                     value={colabfoldBatchSize}
                                     onChange={(e) => setColabfoldBatchSize?.(clampColabfoldBatchSize(e.target.value, DEFAULT_COLABFOLD_BATCH_SIZE))}

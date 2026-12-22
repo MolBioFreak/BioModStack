@@ -802,7 +802,7 @@ def test_prefetch_rest_api_inspect_start_list_get_cancel_and_import(tmp_path, mo
         "cached": 0,
         "missing": 3,
         "recommended_batch_size": 16,
-        "max_batch_size": 100,
+        "max_batch_size": None,
         "can_batch_requests": True,
     }
 
@@ -817,7 +817,7 @@ def test_prefetch_rest_api_inspect_start_list_get_cancel_and_import(tmp_path, mo
     assert data_gcp["endpoint"] == gcp_endpoint
     assert data_gcp["total_unique"] == 3
     assert data_gcp["recommended_batch_size"] == 100
-    assert data_gcp["max_batch_size"] == 500
+    assert data_gcp["max_batch_size"] is None
     assert data_gcp["can_batch_requests"] is True
 
     # Inspect Neurosnap reports non-batchable 1/1.
@@ -988,3 +988,12 @@ def test_is_job_held_for_msa_prefetch_only_holds_opted_in_missing_jobs(tmp_path,
         params={"protenix_use_msa": False, "msa_prefetch_first": True, "sequence": _make_seq(703)},
     )
     assert msa_prefetch.is_job_held_for_msa_prefetch(nomsa_job) == (False, None)
+
+
+def test_colabfold_batch_size_keeps_explicit_counts_and_env_default(monkeypatch):
+    assert api.resolve_colabfold_batch_size(None, 462) == (462, 16, None)
+    assert api.resolve_colabfold_batch_size(None, 999) == (999, 16, None)
+    monkeypatch.setenv("BMS_COLABFOLD_BATCH_SIZE", "999")
+    assert api.resolve_colabfold_batch_size() == (999, 999, None)
+    with pytest.raises(api.MSAAPIError):
+        api.resolve_colabfold_batch_size(None, 0)

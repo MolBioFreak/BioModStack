@@ -67,9 +67,7 @@ PUBLIC_COLABFOLD_ENDPOINT = SERVICES["colabfold_api"]
 DEFAULT_NEUROSNAP_MAX_CONCURRENT = 2
 ACTIVE_SLOTS_SCHEMA = "bms.msa-active-slots.v1"
 DEFAULT_PUBLIC_COLABFOLD_BATCH_SIZE = 16
-MAX_PUBLIC_COLABFOLD_BATCH_SIZE = 100
 DEFAULT_CUSTOM_COLABFOLD_BATCH_SIZE = 100
-MAX_CUSTOM_COLABFOLD_BATCH_SIZE = 500
 MAX_BATCH_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB streaming batch ceiling
 _TAILSCALE_CGNAT = ipaddress.IPv4Network("100.64.0.0/10")
 _RFC1918_NETWORKS = (
@@ -249,27 +247,25 @@ def is_public_colabfold_endpoint(endpoint: str | None = None) -> bool:
 def resolve_colabfold_batch_size(
     endpoint: str | None = None,
     batch_size: int | None = None,
-) -> tuple[int, int, int]:
+) -> tuple[int, int, None]:
     """Return (effective_batch_size, recommended_batch_size, max_batch_size)."""
     service_url = resolve_service_url("colabfold_api", endpoint)
     is_public = service_url == PUBLIC_COLABFOLD_ENDPOINT
     default_rec = DEFAULT_PUBLIC_COLABFOLD_BATCH_SIZE if is_public else DEFAULT_CUSTOM_COLABFOLD_BATCH_SIZE
-    max_allowed = MAX_PUBLIC_COLABFOLD_BATCH_SIZE if is_public else MAX_CUSTOM_COLABFOLD_BATCH_SIZE
     recommended = default_rec
     env_raw = os.environ.get("BMS_COLABFOLD_BATCH_SIZE", "").strip()
     if env_raw:
         try:
             env_val = int(env_raw)
             if env_val >= 1:
-                recommended = min(env_val, max_allowed)
+                recommended = env_val
         except ValueError:
             pass
     if batch_size is None:
-        return recommended, recommended, max_allowed
+        return recommended, recommended, None
     if type(batch_size) is not int or batch_size < 1:
         raise MSAAPIError("batch_size must be a positive integer")
-    effective = min(batch_size, MAX_CUSTOM_COLABFOLD_BATCH_SIZE)
-    return effective, recommended, max_allowed
+    return batch_size, recommended, None
 
 
 def _looks_like_credit_or_quota(status: int, body: bytes) -> bool:
@@ -1712,7 +1708,7 @@ class MSAClient:
     ) -> dict:
         """Deduplicate, check single-monomer cache, and prefetch missing sequences in batches.
 
-        ColabFold unpaired mode sends 1 ticket per chunk (up to 500 sequences) and
+        ColabFold unpaired mode sends 1 ticket per chunk and
         splits every block into its canonical single-monomer cache entry.
         Neurosnap strictly submits 1 sequence per job with bounded concurrency.
         """

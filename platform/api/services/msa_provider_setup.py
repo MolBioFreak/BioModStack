@@ -103,7 +103,7 @@ def resolve_colabfold_batch_size_option(
     *,
     endpoint: str | None = None,
     batch_size: int | None = None,
-) -> tuple[int, int, int]:
+) -> tuple[int, int, None]:
     """Return (effective, recommended, max_allowed) batch size for ColabFold requests."""
     from biomodstack_msa_api import resolve_colabfold_batch_size
 

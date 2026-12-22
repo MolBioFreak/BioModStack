@@ -7,7 +7,6 @@ export type MsaPrefetchStatus = 'running' | 'completed' | 'failed' | 'cancelled'
 
 export const DEFAULT_COLABFOLD_API_HOST = 'https://api.colabfold.com';
 export const DEFAULT_COLABFOLD_BATCH_SIZE = 16;
-export const MAX_COLABFOLD_BATCH_SIZE = 500;
 export const MSA_PREFETCH_POLL_INTERVAL_MS = 2500;
 
 export interface MsaPrefetchInspectRequest {
@@ -27,7 +26,7 @@ export interface MsaPrefetchInspectResponse {
     cached: number;
     missing: number;
     recommended_batch_size: number;
-    max_batch_size: number;
+    max_batch_size: number | null;
     can_batch_requests: boolean;
 }
 
@@ -124,7 +123,7 @@ export function buildMsaPrefetchSettings(
 export function clampColabfoldBatchSize(raw: unknown, fallback = DEFAULT_COLABFOLD_BATCH_SIZE): number {
     const parsed = Number.parseInt(String(raw ?? fallback), 10);
     if (!Number.isFinite(parsed)) return fallback;
-    return Math.max(1, Math.min(MAX_COLABFOLD_BATCH_SIZE, parsed));
+    return Math.max(1, parsed);
 }
 
 export function formatPrefetchEta(etaSeconds: number | null | undefined): string {

@@ -140,7 +140,7 @@ describe('msaPrefetchApi', () => {
         expect(isMsaPrefetchTerminal('failed')).toBe(true);
 
         expect(clampColabfoldBatchSize(0)).toBe(1);
-        expect(clampColabfoldBatchSize(999)).toBe(500);
+        expect(clampColabfoldBatchSize(999)).toBe(999);
         expect(clampColabfoldBatchSize('64')).toBe(64);
         expect(resolveMsaPrefetchProvider('auto')).toBe('colabfold_api');
         expect(resolveMsaPrefetchProvider('neurosnap_api')).toBe('neurosnap_api');
